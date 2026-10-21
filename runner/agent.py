@@ -28,7 +28,7 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
     {"type": "function", "function": {
         "name": "run_tool",
-        "description": "Run an analysis tool on a challenge file. Allowed commands: file, strings, exiftool, binwalk.",
+        "description": "Run an analysis tool on a challenge file. Allowed commands: file, strings, exiftool, binwalk, steghide, zsteg, foremost, pngcheck, xxd.",
         "parameters": {"type": "object", "properties": {
             "command": {"type": "string"}, "name": {"type": "string"}},
             "required": ["command", "name"]}}},
