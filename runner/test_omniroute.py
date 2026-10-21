@@ -6,7 +6,7 @@ import urllib.request
 from config import OMNIROUTE_API_KEY, OMNIROUTE_BASE_URL
 
 # Change this to any model ID from your OmniRoute list, or an auto/* route.
-MODEL = "auto/fast"
+MODEL = "high-availability"
 
 
 def ask(prompt, model=MODEL):

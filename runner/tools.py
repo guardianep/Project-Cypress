@@ -1,0 +1,52 @@
+"""Tools the agent can call. All file access is limited to the challenges folder."""
+import re
+import subprocess
+from pathlib import Path
+
+CHALLENGES_DIR = (Path(__file__).parent.parent / "challenges").resolve()
+ALLOWED_COMMANDS = {"file", "strings", "exiftool", "binwalk"}
+FLAG_PATTERN = re.compile(r"[A-Za-z0-9_]{2,10}\{[^{}\n]{1,200}\}")
+MAX_OUTPUT = 4000
+
+
+def _safe_path(name):
+    path = (CHALLENGES_DIR / name).resolve()
+    if path != CHALLENGES_DIR and CHALLENGES_DIR not in path.parents:
+        raise ValueError("path is outside the challenges folder")
+    return path
+
+
+def list_files():
+    files = sorted(p.name for p in CHALLENGES_DIR.iterdir() if p.is_file())
+    return "\n".join(files) or "(no files)"
+
+
+def read_file(name):
+    data = _safe_path(name).read_bytes()[:MAX_OUTPUT]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "binary file, hex dump of first 512 bytes:\n" + data[:512].hex(" ")
+
+
+def run_tool(command, name):
+    if command not in ALLOWED_COMMANDS:
+        return f"command not allowed: {command}. Allowed: {sorted(ALLOWED_COMMANDS)}"
+    path = _safe_path(name)
+    try:
+        result = subprocess.run(
+            [command, str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=CHALLENGES_DIR,
+        )
+    except FileNotFoundError:
+        return f"{command} is not installed on this machine"
+    except subprocess.TimeoutExpired:
+        return f"{command} timed out"
+    return (result.stdout + result.stderr)[:MAX_OUTPUT] or "(no output)"
+
+
+def find_flags(text):
+    return FLAG_PATTERN.findall(text)
