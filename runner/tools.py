@@ -1,16 +1,19 @@
 """Tools the agent can call. All file access is limited to the challenges folder."""
 import re
 import subprocess
+import time
 from pathlib import Path
 
 CHALLENGES_DIR = (Path(__file__).parent.parent / "challenges").resolve()
 # Tools that run natively on Windows.
 WINDOWS_TOOLS = {"exiftool"}
-# Tools that only run inside WSL (the default distro, Kali in your setup).
+# Tools that only run inside WSL.
 WSL_TOOLS = {"file", "strings", "binwalk", "steghide", "zsteg", "foremost", "pngcheck", "xxd"}
+WSL_DISTRO = "kali-linux"
 ALLOWED_COMMANDS = WINDOWS_TOOLS | WSL_TOOLS
 FLAG_PATTERN = re.compile(r"[A-Za-z0-9_]{2,10}\{[^{}\n]{1,200}\}")
 MAX_OUTPUT = 4000
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _safe_path(name):
@@ -25,6 +28,26 @@ def _to_wsl_path(path):
     drive = path.drive.rstrip(":").lower()
     rest = path.as_posix()[len(path.drive):]
     return f"/mnt/{drive}{rest}"
+
+
+def _wsl_running_distros():
+    raw = subprocess.run(["wsl", "--list", "--running", "--quiet"], capture_output=True).stdout
+    text = raw.decode("utf-16-le", errors="ignore").replace("\x00", "")
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def _ensure_wsl_running():
+    """Start Kali in the background only if it isn't already running. No console window."""
+    if WSL_DISTRO in _wsl_running_distros():
+        return
+    subprocess.Popen(
+        ["wsl", "-d", WSL_DISTRO, "--", "sleep", "infinity"],
+        creationflags=NO_WINDOW,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(3)
 
 
 def list_files():
@@ -45,7 +68,8 @@ def run_tool(command, name):
         return f"command not allowed: {command}. Allowed: {sorted(ALLOWED_COMMANDS)}"
     path = _safe_path(name)
     if command in WSL_TOOLS:
-        args = ["wsl", "--", command, _to_wsl_path(path)]
+        _ensure_wsl_running()
+        args = ["wsl", "-d", WSL_DISTRO, "--", command, _to_wsl_path(path)]
     else:
         args = [command, str(path)]
     try:
@@ -55,6 +79,7 @@ def run_tool(command, name):
             text=True,
             timeout=60,
             cwd=CHALLENGES_DIR,
+            creationflags=NO_WINDOW,
         )
     except FileNotFoundError:
         return f"{command} is not installed (or wsl is missing)"
