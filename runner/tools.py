@@ -63,6 +63,23 @@ def read_file(name):
         return "binary file, hex dump of first 512 bytes:\n" + data[:512].hex(" ")
 
 
+def _run(args, label, timeout=60):
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=CHALLENGES_DIR,
+            creationflags=NO_WINDOW,
+        )
+    except FileNotFoundError:
+        return f"{label} is not installed (or wsl is missing)"
+    except subprocess.TimeoutExpired:
+        return f"{label} timed out after {timeout}s"
+    return (result.stdout + result.stderr)[:MAX_OUTPUT] or "(no output)"
+
+
 def run_tool(command, name):
     if command not in ALLOWED_COMMANDS:
         return f"command not allowed: {command}. Allowed: {sorted(ALLOWED_COMMANDS)}"
@@ -72,20 +89,24 @@ def run_tool(command, name):
         args = ["wsl", "-d", WSL_DISTRO, "--", command, _to_wsl_path(path)]
     else:
         args = [command, str(path)]
-    try:
-        result = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd=CHALLENGES_DIR,
-            creationflags=NO_WINDOW,
-        )
-    except FileNotFoundError:
-        return f"{command} is not installed (or wsl is missing)"
-    except subprocess.TimeoutExpired:
-        return f"{command} timed out"
-    return (result.stdout + result.stderr)[:MAX_OUTPUT] or "(no output)"
+    return _run(args, command)
+
+
+WORDLIST = "/usr/share/wordlists/rockyou.txt"
+
+
+def crack_zip(name):
+    path = _safe_path(name)
+    _ensure_wsl_running()
+    args = ["wsl", "-d", WSL_DISTRO, "--", "fcrackzip", "-u", "-D", "-p", WORDLIST, _to_wsl_path(path)]
+    return _run(args, "fcrackzip", timeout=300)
+
+
+def extract_zip(name, password):
+    path = _safe_path(name)
+    _ensure_wsl_running()
+    args = ["wsl", "-d", WSL_DISTRO, "--", "unzip", "-P", password, "-p", _to_wsl_path(path)]
+    return _run(args, "unzip")
 
 
 def find_flags(text):
