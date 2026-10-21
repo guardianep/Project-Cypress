@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 
 from config import OMNIROUTE_API_KEY, OMNIROUTE_BASE_URL
-from tools import crack_zip, extract_zip, find_flags, list_files, read_file, run_tool
+from tools import crack_zip, decompile_java, extract_zip, find_flags, list_files, read_file, run_tool
 
 # Set this to your combo name (or any model ID from your list).
 MODEL = "high-availability"
@@ -40,6 +40,10 @@ TOOLS = [
         "name": "extract_zip",
         "description": "Print the contents of a password-protected zip using a known password.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "password": {"type": "string"}}, "required": ["name", "password"]}}},
+    {"type": "function", "function": {
+        "name": "decompile_java",
+        "description": "Decompile a .jar or .apk challenge file to Java source with jadx. Then read the .java files it lists.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
     {"type": "function", "function": {
         "name": "report_flag",
         "description": "Call this once you have found the flag.",
@@ -76,6 +80,8 @@ def run_call(call):
         return crack_zip(args["name"])
     if name == "extract_zip":
         return extract_zip(args["name"], args["password"])
+    if name == "decompile_java":
+        return decompile_java(args["name"])
     if name == "report_flag":
         return f"flag reported: {args['flag']}"
     return f"unknown tool: {name}"

@@ -64,11 +64,11 @@ def read_file(name):
 
 
 def _run(args, label, timeout=60):
+    # Read raw bytes and decode safely, so binary output never crashes the runner.
     try:
         result = subprocess.run(
             args,
             capture_output=True,
-            text=True,
             timeout=timeout,
             cwd=CHALLENGES_DIR,
             creationflags=NO_WINDOW,
@@ -77,7 +77,9 @@ def _run(args, label, timeout=60):
         return f"{label} is not installed (or wsl is missing)"
     except subprocess.TimeoutExpired:
         return f"{label} timed out after {timeout}s"
-    return (result.stdout + result.stderr)[:MAX_OUTPUT] or "(no output)"
+    raw = (result.stdout or b"") + (result.stderr or b"")
+    text = raw.decode("utf-8", errors="replace")
+    return text[:MAX_OUTPUT] or "(no output)"
 
 
 def run_tool(command, name):
@@ -100,6 +102,19 @@ def crack_zip(name):
     _ensure_wsl_running()
     args = ["wsl", "-d", WSL_DISTRO, "--", "fcrackzip", "-u", "-D", "-p", WORDLIST, _to_wsl_path(path)]
     return _run(args, "fcrackzip", timeout=300)
+
+
+def decompile_java(name):
+    """Decompile a .jar or .apk into <name>_src/ inside challenges/ using jadx (runs in WSL)."""
+    path = _safe_path(name)
+    out = CHALLENGES_DIR / f"{path.stem}_src"
+    out.mkdir(exist_ok=True)
+    _ensure_wsl_running()
+    args = ["wsl", "-d", WSL_DISTRO, "--", "jadx", "-d", _to_wsl_path(out), _to_wsl_path(path)]
+    log = _run(args, "jadx", timeout=300)
+    files = sorted(p.relative_to(CHALLENGES_DIR).as_posix() for p in out.rglob("*.java"))
+    listing = "\n".join(files[:60]) or "(no .java files produced)"
+    return f"{log[:1500]}\n\nJava files in {out.name}/ ({len(files)} total):\n{listing}"
 
 
 def extract_zip(name, password):
