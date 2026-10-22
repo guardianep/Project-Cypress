@@ -1,18 +1,23 @@
 """Tools the agent can call. All file access is limited to the challenges folder."""
+import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 CHALLENGES_DIR = (Path(__file__).parent.parent / "challenges").resolve()
 # Tools that run natively on Windows.
 WINDOWS_TOOLS = {"exiftool"}
-# Tools that only run inside WSL.
-WSL_TOOLS = {"file", "strings", "binwalk", "steghide", "zsteg", "foremost", "pngcheck", "xxd"}
+# Native on Linux/GitHub Actions; routed through Kali WSL on Windows.
+WSL_TOOLS = {
+    "file", "strings", "binwalk", "steghide", "zsteg", "foremost",
+    "pngcheck", "xxd", "objdump", "readelf",
+}
 WSL_DISTRO = "kali-linux"
+IS_WINDOWS = os.name == "nt"
 ALLOWED_COMMANDS = WINDOWS_TOOLS | WSL_TOOLS
 FLAG_PATTERN = re.compile(r"[A-Za-z0-9_]{2,10}\{[^{}\n]{1,200}\}")
 MAX_OUTPUT = 4000
+MAX_TOOL_OUTPUT = 16000
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -30,24 +35,15 @@ def _to_wsl_path(path):
     return f"/mnt/{drive}{rest}"
 
 
-def _wsl_running_distros():
-    raw = subprocess.run(["wsl", "--list", "--running", "--quiet"], capture_output=True).stdout
-    text = raw.decode("utf-16-le", errors="ignore").replace("\x00", "")
-    return {line.strip() for line in text.splitlines() if line.strip()}
+def _linux_args(command, *args):
+    """WSL starts its distro on demand; no detached keepalive process is needed."""
+    if IS_WINDOWS:
+        return ["wsl", "-d", WSL_DISTRO, "--", command, *args]
+    return [command, *args]
 
 
-def _ensure_wsl_running():
-    """Start Kali in the background only if it isn't already running. No console window."""
-    if WSL_DISTRO in _wsl_running_distros():
-        return
-    subprocess.Popen(
-        ["wsl", "-d", WSL_DISTRO, "--", "sleep", "infinity"],
-        creationflags=NO_WINDOW,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    time.sleep(3)
+def _linux_path(path):
+    return _to_wsl_path(path) if IS_WINDOWS else str(path)
 
 
 def list_files():
@@ -56,7 +52,8 @@ def list_files():
 
 
 def read_file(name):
-    data = _safe_path(name).read_bytes()[:MAX_OUTPUT]
+    with _safe_path(name).open("rb") as handle:
+        data = handle.read(MAX_OUTPUT)
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
@@ -69,17 +66,22 @@ def _run(args, label, timeout=60):
         result = subprocess.run(
             args,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             timeout=timeout,
             cwd=CHALLENGES_DIR,
-            creationflags=NO_WINDOW,
+            creationflags=NO_WINDOW if IS_WINDOWS else 0,
         )
     except FileNotFoundError:
         return f"{label} is not installed (or wsl is missing)"
     except subprocess.TimeoutExpired:
         return f"{label} timed out after {timeout}s"
+    except OSError as exc:
+        return f"{label} could not start: {exc.strerror or type(exc).__name__}"
     raw = (result.stdout or b"") + (result.stderr or b"")
     text = raw.decode("utf-8", errors="replace")
-    return text[:MAX_OUTPUT] or "(no output)"
+    if result.returncode:
+        return f"{label} failed (exit {result.returncode}):\n{text}"[:MAX_TOOL_OUTPUT]
+    return text[:MAX_TOOL_OUTPUT] or "(no output)"
 
 
 def run_tool(command, name):
@@ -87,8 +89,21 @@ def run_tool(command, name):
         return f"command not allowed: {command}. Allowed: {sorted(ALLOWED_COMMANDS)}"
     path = _safe_path(name)
     if command in WSL_TOOLS:
-        _ensure_wsl_running()
-        args = ["wsl", "-d", WSL_DISTRO, "--", command, _to_wsl_path(path)]
+        target = _linux_path(path)
+        if command == "steghide":
+            # A bare filename is not a valid steghide subcommand. Empty -p avoids
+            # an interactive prompt; use extract_steghide for a known password.
+            options = ["info", target, "-p", ""]
+        elif command == "foremost":
+            out = _safe_path(f"{path.stem}_carved")
+            options = ["-i", target, "-o", _linux_path(out)]
+        elif command == "objdump":
+            options = ["-d", target]
+        elif command == "readelf":
+            options = ["-h", "-S", "-s", target]
+        else:
+            options = [target]
+        args = _linux_args(command, *options)
     else:
         args = [command, str(path)]
     return _run(args, command)
@@ -97,20 +112,19 @@ def run_tool(command, name):
 WORDLIST = "/usr/share/wordlists/rockyou.txt"
 
 
-def crack_zip(name):
+def crack_zip(name, wordlist=None):
     path = _safe_path(name)
-    _ensure_wsl_running()
-    args = ["wsl", "-d", WSL_DISTRO, "--", "fcrackzip", "-u", "-D", "-p", WORDLIST, _to_wsl_path(path)]
+    dictionary = _linux_path(_safe_path(wordlist)) if wordlist else WORDLIST
+    args = _linux_args("fcrackzip", "-u", "-D", "-p", dictionary, _linux_path(path))
     return _run(args, "fcrackzip", timeout=300)
 
 
 def decompile_java(name):
-    """Decompile a .jar or .apk into <name>_src/ inside challenges/ using jadx (runs in WSL)."""
+    """Decompile a .jar or .apk using native Linux JADX or Kali WSL on Windows."""
     path = _safe_path(name)
-    out = CHALLENGES_DIR / f"{path.stem}_src"
+    out = _safe_path(f"{path.stem}_src")
     out.mkdir(exist_ok=True)
-    _ensure_wsl_running()
-    args = ["wsl", "-d", WSL_DISTRO, "--", "jadx", "-d", _to_wsl_path(out), _to_wsl_path(path)]
+    args = _linux_args("jadx", "-d", _linux_path(out), _linux_path(path))
     log = _run(args, "jadx", timeout=300)
     files = sorted(p.relative_to(CHALLENGES_DIR).as_posix() for p in out.rglob("*.java"))
     listing = "\n".join(files[:60]) or "(no .java files produced)"
@@ -119,9 +133,24 @@ def decompile_java(name):
 
 def extract_zip(name, password):
     path = _safe_path(name)
-    _ensure_wsl_running()
-    args = ["wsl", "-d", WSL_DISTRO, "--", "unzip", "-P", password, "-p", _to_wsl_path(path)]
+    args = _linux_args("unzip", "-P", password, "-p", _linux_path(path))
     return _run(args, "unzip")
+
+
+def extract_steghide(name, password):
+    """Extract to a fresh, challenge-local file without an interactive prompt."""
+    path = _safe_path(name)
+    out = _safe_path(f"{path.stem}_extracted.bin")
+    if out.exists():
+        return "steghide output already exists; refusing to overwrite it"
+    args = _linux_args(
+        "steghide", "extract", "-sf", _linux_path(path),
+        "-xf", _linux_path(out), "-p", password,
+    )
+    log = _run(args, "steghide")
+    if out.is_file():
+        return f"{log}\nExtracted file: {out.relative_to(CHALLENGES_DIR).as_posix()}"
+    return log
 
 
 def find_flags(text):

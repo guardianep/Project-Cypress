@@ -5,7 +5,10 @@ import urllib.error
 import urllib.request
 
 from config import OMNIROUTE_API_KEY, OMNIROUTE_BASE_URL
-from tools import crack_zip, decompile_java, extract_zip, find_flags, list_files, read_file, run_tool
+from tools import (
+    crack_zip, decompile_java, extract_steghide, extract_zip, find_flags,
+    list_files, read_file, run_tool,
+)
 
 # Set this to your combo name (or any model ID from your list).
 MODEL = "high-availability"
@@ -28,14 +31,22 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
     {"type": "function", "function": {
         "name": "run_tool",
-        "description": "Run an analysis tool on a challenge file. Allowed commands: file, strings, exiftool, binwalk, steghide, zsteg, foremost, pngcheck, xxd.",
+        "description": "Run an analysis tool on a challenge file. Allowed commands: file, strings, exiftool, binwalk, steghide (info only), zsteg, foremost, pngcheck, xxd, objdump (disassembly), readelf (headers/symbols).",
         "parameters": {"type": "object", "properties": {
             "command": {"type": "string"}, "name": {"type": "string"}},
             "required": ["command", "name"]}}},
     {"type": "function", "function": {
         "name": "crack_zip",
-        "description": "Crack a password-protected zip with a dictionary attack (rockyou). Returns the password if found.",
-        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+        "description": "Crack a challenge ZIP with a dictionary. Optional wordlist is a challenge-local file; defaults to rockyou on Kali.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "wordlist": {"type": "string"}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "extract_steghide",
+        "description": "Extract a steghide payload using a known password into a fresh challenge-local file, then read_file on the returned filename.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "password": {"type": "string"}},
+            "required": ["name", "password"]}}},
     {"type": "function", "function": {
         "name": "extract_zip",
         "description": "Print the contents of a password-protected zip using a known password.",
@@ -77,9 +88,11 @@ def run_call(call):
     if name == "run_tool":
         return run_tool(args["command"], args["name"])
     if name == "crack_zip":
-        return crack_zip(args["name"])
+        return crack_zip(args["name"], args.get("wordlist"))
     if name == "extract_zip":
         return extract_zip(args["name"], args["password"])
+    if name == "extract_steghide":
+        return extract_steghide(args["name"], args["password"])
     if name == "decompile_java":
         return decompile_java(args["name"])
     if name == "report_flag":
