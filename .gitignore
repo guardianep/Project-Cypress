@@ -1,7 +1,10 @@
 ﻿node_modules/
 .env
 *.key
-challenges/
+challenges/*
+!challenges/inbox/
+challenges/inbox/*
+!challenges/inbox/README.md
 output/
 __pycache__/
 /tool-validation/

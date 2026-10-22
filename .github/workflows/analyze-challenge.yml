@@ -1,0 +1,102 @@
+name: Authorized challenge file analysis
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Use generated demos or a file already in challenges/inbox
+        type: choice
+        options: [demo, inbox]
+        default: demo
+      sample:
+        description: Inbox-relative filename (not a URL); unused for demos
+        type: string
+        default: ""
+      profile:
+        description: Fixed analysis profile; demo-suite is demo-only
+        type: choice
+        options: [demo-suite, triage, stego, java, elf, zip, carve]
+        default: demo-suite
+      wordlist:
+        description: Optional inbox-relative dictionary for ZIP (max 1 MiB)
+        type: string
+        default: ""
+      authorized:
+        description: I am authorized to analyze and upload this sample to this private repository
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: challenge-analysis
+  cancel-in-progress: false
+jobs:
+  analysis:
+    if: github.actor == 'josiahdavegilbert-alt' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check input handling and isolation contracts
+        run: python3 -m unittest discover -s tests -p test_challenge_analysis.py -v
+      - name: Validate and stage the explicit request
+        env:
+          SOURCE: ${{ inputs.source }}
+          SAMPLE: ${{ inputs.sample }}
+          PROFILE: ${{ inputs.profile }}
+          WORDLIST: ${{ inputs.wordlist }}
+          AUTHORIZED: ${{ inputs.authorized }}
+        run: |
+          python3 scripts/prepare_challenge_analysis.py \
+            --stage "$RUNNER_TEMP/ctf-analysis-input" \
+            --source "$SOURCE" --sample "$SAMPLE" --profile "$PROFILE" \
+            --wordlist "$WORDLIST" --authorized "$AUTHORIZED"
+          mkdir "$RUNNER_TEMP/ctf-analysis-output"
+          chmod 0777 "$RUNNER_TEMP/ctf-analysis-output"
+      - name: Build the analysis image without samples or credentials
+        run: |
+          # Build only a small allowlisted context; don't send the repository,
+          # private inbox, .git, or potential .env files to the Docker daemon.
+          context="$RUNNER_TEMP/ctf-analysis-build"
+          mkdir -p "$context/scripts" "$context/runner"
+          cp tools/challenge-analysis/Dockerfile "$context/Dockerfile"
+          cp scripts/analyze_challenge.py scripts/validate_tools.py "$context/scripts/"
+          cp runner/tools.py "$context/runner/"
+          docker build --pull --tag ctf-file-analysis "$context"
+      - name: Analyze offline as non-root with read-only samples
+        env:
+          CTF_SAMPLE_PASSPHRASE: ${{ secrets.CTF_SAMPLE_PASSPHRASE }}
+        run: |
+          timeout --signal=TERM --kill-after=10s 15m \
+            docker run --rm --name "ctf-analysis-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges \
+              --user 10001:10001 --memory 3g --memory-swap 3g \
+              --cpus 2 --pids-limit 256 \
+              --ulimit core=0 --ulimit nofile=512:512 \
+              --tmpfs /tmp:rw,noexec,nosuid,nodev,size=384m,mode=1777 \
+              --mount "type=bind,source=$RUNNER_TEMP/ctf-analysis-input,target=/input,readonly" \
+              --mount "type=bind,source=$RUNNER_TEMP/ctf-analysis-output,target=/output" \
+              --env CTF_SAMPLE_PASSPHRASE \
+              ctf-file-analysis
+      - name: Publish the fixed-format summary
+        if: ${{ always() }}
+        run: |
+          if test -f "$RUNNER_TEMP/ctf-analysis-output/summary.md"; then
+            cat "$RUNNER_TEMP/ctf-analysis-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Preserve analysis reports and bounded recovered files
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: challenge-analysis-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ctf-analysis-output/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Clean up any interrupted container
+        if: ${{ always() }}
+        run: docker rm --force "ctf-analysis-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" 2>/dev/null || true
