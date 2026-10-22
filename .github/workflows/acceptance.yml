@@ -16,6 +16,9 @@ jobs:
       (github.event.issue.user.login == 'josiahdavegilbert-alt' &&
        github.event.issue.title == '[Cypress] Run acceptance'))
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
     timeout-minutes: 10
     permissions:
       contents: read
@@ -44,18 +47,18 @@ jobs:
           retention-days: 7
           if-no-files-found: error
           path: |
-            acceptance-result.json
-            acceptance-network.jsonl
-            install-diagnostic.json
-            cypress/screenshots/acceptance/**/*.png
-            package-lock.json
+            website/acceptance-result.json
+            website/acceptance-network.jsonl
+            website/install-diagnostic.json
+            website/cypress/screenshots/acceptance/**/*.png
+            website/package-lock.json
       - name: Download preserved evidence for round-trip verification
         id: download
         if: ${{ always() && !cancelled() && steps.upload.outcome == 'success' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: acceptance-${{ github.run_id }}-${{ github.run_attempt }}
-          path: restored-acceptance
+          path: website/restored-acceptance
       - name: Verify restored screenshots and publish asset report
         if: ${{ always() && !cancelled() && steps.install.outcome == 'success' }}
         env:

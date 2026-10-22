@@ -10,6 +10,9 @@ jobs:
   rehearsal:
     if: github.actor == 'josiahdavegilbert-alt'
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -40,14 +43,14 @@ jobs:
           retention-days: 7
           if-no-files-found: error
           path: |
-            rehearsal-output/
-            install-diagnostic.json
+            website/rehearsal-output/
+            website/install-diagnostic.json
       - name: Retrieve uploaded evidence
         if: ${{ success() }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: competition-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .rehearsal-downloaded
+          path: website/.rehearsal-downloaded
       - name: Verify downloaded identity, files and lockfile
         if: ${{ success() }}
         run: |

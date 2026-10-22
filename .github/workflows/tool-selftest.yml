@@ -1,0 +1,58 @@
+name: CTF tool capability self-test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tool-selftest-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  fixtures:
+    if: github.actor == 'josiahdavegilbert-alt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test runner contracts without external tools
+        run: python3 -m unittest discover -s tests -p test_tool_runner.py -v
+      - name: Install Linux analysis tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            steghide file binutils binwalk foremost pngcheck xxd \
+            libimage-exiftool-perl fcrackzip unzip zip ruby ruby-dev \
+            build-essential default-jdk-headless
+          sudo gem install zsteg --version 0.2.14 --no-document
+      - name: Install checksum-verified JADX
+        env:
+          JADX_VERSION: 1.5.6
+          JADX_SHA256: 545ea2be9c242511bc145755cf4bda2485ade42966e096f8b4d3da2a230e8974
+        run: |
+          curl --fail --location --retry 3 \
+            "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" \
+            --output "$RUNNER_TEMP/jadx.zip"
+          echo "$JADX_SHA256  $RUNNER_TEMP/jadx.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/jadx.zip" -d "$RUNNER_TEMP/jadx"
+          chmod +x "$RUNNER_TEMP/jadx/bin/jadx"
+          echo "$RUNNER_TEMP/jadx/bin" >> "$GITHUB_PATH"
+      - name: Exercise real tools on generated fixtures
+        run: python3 scripts/validate_tools.py
+      - name: Publish capability summary
+        if: ${{ always() }}
+        run: |
+          if test -f tool-validation/summary.md; then
+            cat tool-validation/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Preserve fixture-only evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tool-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tool-validation/
+          retention-days: 7
+          if-no-files-found: warn
