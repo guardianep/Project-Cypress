@@ -8,7 +8,7 @@ CHALLENGES_DIR = (Path(__file__).parent.parent / "challenges").resolve()
 # Tools that run natively on Windows.
 WINDOWS_TOOLS = {"exiftool"}
 # Tools that only run inside WSL.
-WSL_TOOLS = {"file", "strings", "binwalk", "steghide", "zsteg", "foremost", "pngcheck", "xxd"}
+WSL_TOOLS = {"file", "strings", "binwalk", "steghide", "zsteg", "foremost", "pngcheck", "xxd", "objdump"}
 WSL_DISTRO = "kali-linux"
 ALLOWED_COMMANDS = WINDOWS_TOOLS | WSL_TOOLS
 FLAG_PATTERN = re.compile(r"[A-Za-z0-9_]{2,10}\{[^{}\n]{1,200}\}")
@@ -82,16 +82,32 @@ def _run(args, label, timeout=60):
     return text[:MAX_OUTPUT] or "(no output)"
 
 
+# Flags the model may pass to objdump. Anything else is refused.
+OBJDUMP_FLAGS = {"-d", "-D", "-s", "-f", "-x", "-h", "-M", "intel", "att", "-j", ".text"}
+
+
 def run_tool(command, name):
-    if command not in ALLOWED_COMMANDS:
-        return f"command not allowed: {command}. Allowed: {sorted(ALLOWED_COMMANDS)}"
+    import shlex
+    try:
+        parts = shlex.split(command)
+    except ValueError as e:
+        return f"could not parse command: {e}"
+    if not parts:
+        return "empty command"
+    tool, extra = parts[0], parts[1:]
+    if tool not in ALLOWED_COMMANDS:
+        return f"command not allowed: {tool}. Allowed: {sorted(ALLOWED_COMMANDS)}"
+    if extra and tool != "objdump":
+        return f"extra arguments are only allowed for objdump: {command}"
+    if tool == "objdump" and any(a not in OBJDUMP_FLAGS for a in extra):
+        return f"objdump flag not allowed in: {command}. Allowed flags: -d -D -s -f -x -h -M intel -j .text"
     path = _safe_path(name)
-    if command in WSL_TOOLS:
+    if tool in WSL_TOOLS:
         _ensure_wsl_running()
-        args = ["wsl", "-d", WSL_DISTRO, "--", command, _to_wsl_path(path)]
+        args = ["wsl", "-d", WSL_DISTRO, "--", tool, *extra, _to_wsl_path(path)]
     else:
-        args = [command, str(path)]
-    return _run(args, command)
+        args = [tool, *extra, str(path)]
+    return _run(args, tool)
 
 
 WORDLIST = "/usr/share/wordlists/rockyou.txt"
@@ -122,6 +138,49 @@ def extract_zip(name, password):
     _ensure_wsl_running()
     args = ["wsl", "-d", WSL_DISTRO, "--", "unzip", "-P", password, "-p", _to_wsl_path(path)]
     return _run(args, "unzip")
+
+
+def extract_plain_zip(name):
+    """Unzip an archive with NO password into <stem>_extracted/ inside challenges/ (Python zipfile, no shell)."""
+    import zipfile
+    path = _safe_path(name)
+    out = CHALLENGES_DIR / f"{path.stem}_extracted"
+    out.mkdir(exist_ok=True)
+    root = out.resolve()
+    try:
+        with zipfile.ZipFile(path) as z:
+            for member in z.infolist():
+                target = (out / member.filename).resolve()
+                if target != root and root not in target.parents:
+                    return f"refused: unsafe path inside archive: {member.filename}"
+            z.extractall(out)
+            names = z.namelist()
+    except RuntimeError as e:
+        return f"could not extract (probably password protected): {e}"
+    except zipfile.BadZipFile as e:
+        return f"not a valid zip file: {e}"
+    return f"extracted into {out.name}/: " + ", ".join(names[:40])
+
+
+def try_steghide(name, passwords):
+    """Try each passphrase with steghide extract. Returns the first one that reveals hidden data."""
+    path = _safe_path(name)
+    _ensure_wsl_running()
+    out = path.parent / f"{path.stem}_steg_out.bin"
+    tried = []
+    for pw in passwords[:50]:
+        if out.exists():
+            out.unlink()
+        args = ["wsl", "-d", WSL_DISTRO, "--", "steghide", "extract",
+                "-sf", _to_wsl_path(path), "-p", pw, "-xf", _to_wsl_path(out), "-f"]
+        _run(args, "steghide", timeout=60)
+        tried.append(repr(pw))
+        if out.exists() and out.stat().st_size > 0:
+            data = out.read_bytes()
+            preview = data[:MAX_OUTPUT].decode("utf-8", errors="replace")
+            return (f"steghide extracted {len(data)} bytes with passphrase {pw!r} "
+                    f"into {out.name}:\n{preview}")
+    return "steghide found nothing with these passphrases: " + ", ".join(tried)
 
 
 def find_flags(text):
