@@ -82,6 +82,8 @@ jobs:
               --mount "type=bind,source=$RUNNER_TEMP/ctf-analysis-input,target=/input,readonly" \
               --mount "type=bind,source=$RUNNER_TEMP/ctf-analysis-output,target=/output" \
               --env CTF_SAMPLE_PASSPHRASE \
+              --env "ANALYSIS_COMMIT=$GITHUB_SHA" \
+              --env "ANALYSIS_RUN_ID=$GITHUB_RUN_ID" \
               ctf-file-analysis
       - name: Publish the fixed-format summary
         if: ${{ always() }}

@@ -2,7 +2,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/tmp \
-    JAVA_TOOL_OPTIONS="-Xmx1024m -Djava.io.tmpdir=/tmp" \
+    JAVA_TOOL_OPTIONS="-Xmx1024m -Djava.io.tmpdir=/tmp -Duser.home=/tmp" \
     PATH="/opt/jadx/bin:${PATH}"
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
       ca-certificates curl python3 steghide file binutils binwalk foremost \

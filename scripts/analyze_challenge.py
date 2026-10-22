@@ -301,12 +301,13 @@ def isolation_evidence():
     evidence = {
         "uid": os.geteuid(),
         "no_new_privileges": bool(re.search(r"^NoNewPrivs:\s+1$", status, re.MULTILINE)),
+        "effective_capabilities_zero": bool(re.search(r"^CapEff:\s+0+$", status, re.MULTILINE)),
         "network_interfaces": sorted(p.name for p in Path("/sys/class/net").iterdir()),
         "root_read_only": "ro" in mounts.get("/", []),
         "input_read_only": "ro" in mounts.get("/input", []),
         "temporary_files_noexec": "noexec" in mounts.get("/tmp", []),
     }
-    if (evidence["uid"] == 0 or not evidence["no_new_privileges"]
+    if (evidence["uid"] == 0 or not evidence["no_new_privileges"] or not evidence["effective_capabilities_zero"]
             or evidence["network_interfaces"] != ["lo"]
             or not all(evidence[k] for k in ("root_read_only", "input_read_only", "temporary_files_noexec"))):
         raise RuntimeError("Required container isolation is not active")
@@ -350,6 +351,9 @@ def main():
     summary = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "source": request["source"], "reports": reports,
+        "commit": os.environ.get("ANALYSIS_COMMIT"),
+        "run_id": os.environ.get("ANALYSIS_RUN_ID"),
+        "input": {k: request[k] for k in ("inbox_name", "sha256", "bytes") if k in request},
         "note": "Tool errors are reported explicitly; workflow completion is not proof of a solved challenge.",
     }
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -364,4 +368,18 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # Don't interpolate parser/sample text into the Actions log or summary.
+        destination = Path("/output")
+        if destination.is_dir():
+            (destination / "error.json").write_text(json.dumps({
+                "status": "failed", "exception": type(exc).__name__,
+                "message": redact(str(exc), os.environ.get("CTF_SAMPLE_PASSPHRASE", "")),
+            }, indent=2) + "\n")
+            (destination / "summary.md").write_text(
+                "# Challenge analysis stopped\n\n"
+                "Analysis did not complete. Download the artifact and read error.json.\n")
+        print("Analysis stopped: " + type(exc).__name__, file=sys.stderr)
+        raise SystemExit(1)
