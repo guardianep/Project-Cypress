@@ -10,8 +10,8 @@ from tools import (
     list_files, read_file, run_tool, try_steghide,
 )
 
-# Set this to your combo name (or any model ID from your list).
-MODEL = "high-availability"
+# Combo names (or model IDs) to try in order. If one fails, the next one is used.
+MODELS = ["high-availability", "freessstack"]
 MAX_STEPS = 20
 LAST_MODEL = None  # name of the model that sent the latest reply
 
@@ -77,9 +77,9 @@ TOOLS = [
 ]
 
 
-def chat(messages):
+def _post(model, messages):
     body = json.dumps({
-        "model": MODEL,
+        "model": model,
         "messages": messages,
         "tools": TOOLS,
         "max_tokens": 1000,
@@ -90,10 +90,21 @@ def chat(messages):
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {OMNIROUTE_API_KEY}"},
     )
     with urllib.request.urlopen(req, timeout=180) as resp:
-        global LAST_MODEL
-        data = json.loads(resp.read().decode("utf-8"))
-        LAST_MODEL = data.get("model", "unknown")
-        return data["choices"][0]["message"]
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def chat(messages):
+    global LAST_MODEL
+    last_error = None
+    for model in MODELS:
+        try:
+            data = _post(model, messages)
+            LAST_MODEL = data.get("model", model)
+            return data["choices"][0]["message"]
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, ValueError) as e:
+            last_error = e
+            print(f"[fallback] {model} failed ({e}); trying next stack")
+    raise RuntimeError(f"all stacks failed; last error: {last_error}")
 
 
 TARGET = None  # set by solve(): the one challenge file this run may touch
