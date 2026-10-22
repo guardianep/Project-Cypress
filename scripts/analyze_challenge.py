@@ -8,12 +8,14 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 PROFILES = ("triage", "stego", "java", "elf", "zip", "carve")
 TOOLS = {
@@ -104,6 +106,43 @@ def detect_kind(sample):
     return "other"
 
 
+def unwrap_single_file(bundle, work, password=""):
+    """Read one bounded archive member into a fixed name; never extract paths."""
+    with zipfile.ZipFile(bundle) as archive:
+        infos = archive.infolist()
+        members = [item for item in infos if not item.is_dir()]
+        if len(infos) > 128 or len(members) != 1:
+            raise ValueError("Bundled stego/ELF input must contain exactly one regular file")
+        item = members[0]
+        name = PurePosixPath(item.filename)
+        mode = stat.S_IFMT(item.external_attr >> 16)
+        if (name.is_absolute() or ".." in name.parts or "\\" in item.filename
+                or mode not in (0, stat.S_IFREG)):
+            raise ValueError("Unsafe ZIP member path or non-regular file")
+        if not 0 < item.file_size <= MAX_SAMPLE:
+            raise ValueError("Unwrapped sample exceeds the 25 MiB limit or is empty")
+        suffix = name.suffix.lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,12}", suffix):
+            suffix = ".bin"
+        target = work / ("member" + suffix)
+        count = 0
+        with archive.open(item, pwd=password.encode() if password else None) as source:
+            with target.open("xb") as destination:
+                while True:
+                    chunk = source.read(min(65536, MAX_SAMPLE + 1 - count))
+                    if not chunk:
+                        break
+                    count += len(chunk)
+                    if count > MAX_SAMPLE:
+                        raise ValueError("Decompression exceeded the unwrapped sample limit")
+                    destination.write(chunk)
+        return target, {
+            "member": redact(item.filename, password),
+            "member_bytes": count,
+            "member_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        }
+
+
 def export_files(work, paths, output, password):
     recovered = output / "recovered"
     manifest = []
@@ -139,6 +178,11 @@ def analyze(sample, profile, output, password="", wordlist=None):
         work = Path(temporary).resolve()
         target = work / ("sample" + sample.suffix.lower())
         shutil.copyfile(sample, target)
+        original_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+        original_bytes = target.stat().st_size
+        bundle = None
+        if profile in ("stego", "elf") and detect_kind(target) == "zip-container":
+            target, bundle = unwrap_single_file(target, work, password)
         kind = detect_kind(target)
         results = []
         generated = []
@@ -204,8 +248,9 @@ def analyze(sample, profile, output, password="", wordlist=None):
         errors = sum(item["status"] in ("tool_error", "timeout", "unavailable") for item in results)
         summary = {
             "profile": profile, "detected_kind": kind,
-            "sample_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
-            "sample_bytes": target.stat().st_size,
+            "sample_sha256": original_hash, "sample_bytes": original_bytes,
+            "analyzed_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+            "analyzed_bytes": target.stat().st_size, "bundle": bundle,
             "status": "completed_with_tool_errors" if errors else "completed",
             "tool_errors": errors, "tools": results, "recovered": exports,
             "bounds": {"preview_bytes_per_tool": MAX_PREVIEW, "export_bytes": MAX_EXPORT,
@@ -232,13 +277,17 @@ def demo_sample(profile, directory):
     if profile in ("triage", "stego-png"):
         sample = directory / "demo.png"
         sample.write_bytes(make_png())
-    elif profile in ("stego", "stego-empty"):
+    elif profile in ("stego", "stego-empty", "stego-bundle"):
         (directory / "cover.bmp").write_bytes(make_bmp())
         (directory / "secret.txt").write_text("CTF{analysis_workflow_stego}\n")
         sample = directory / "demo.bmp"
-        password = FIXTURE_PASSWORD if profile == "stego" else ""
+        password = FIXTURE_PASSWORD if profile in ("stego", "stego-bundle") else ""
         build("steghide", "embed", "-cf", "cover.bmp", "-ef", "secret.txt",
               "-sf", "demo.bmp", "-p", password, "-f", "-q")
+        if profile == "stego-bundle":
+            sample = directory / "bundle.zip"
+            with zipfile.ZipFile(sample, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.write(directory / "demo.bmp", arcname="nested/fixture.bmp")
     elif profile == "java":
         (directory / "Demo.java").write_text(
             'public final class Demo { public static String marker() { return "CTF{analysis_workflow_java}"; } }\n')
@@ -280,7 +329,7 @@ def check_demo(label, summary, output):
     if label in expected and expected[label] not in text:
         raise AssertionError(f"{label}: expected marker was not recovered")
     recovered = [output / item["artifact_path"] for item in summary["recovered"]]
-    if label in ("stego", "stego-empty") and not any(p.read_bytes() == b"CTF{analysis_workflow_stego}\n" for p in recovered):
+    if label in ("stego", "stego-empty", "stego-bundle") and not any(p.read_bytes() == b"CTF{analysis_workflow_stego}\n" for p in recovered):
         raise AssertionError("steghide workflow did not recover exact payload")
     if label == "java" and not any(b"CTF{analysis_workflow_java}" in p.read_bytes() for p in recovered):
         raise AssertionError("Java workflow did not recover its marker")
@@ -324,11 +373,11 @@ def main():
     (args.output / "runtime.json").write_text(json.dumps(isolation_evidence(), indent=2) + "\n")
     reports = []
     if request.get("source") == "demo":
-        profiles = [*PROFILES, "stego-png", "stego-empty", "zip-empty"] if request["profile"] == "demo-suite" else [request["profile"]]
+        profiles = [*PROFILES, "stego-png", "stego-empty", "zip-empty", "stego-bundle"] if request["profile"] == "demo-suite" else [request["profile"]]
         with tempfile.TemporaryDirectory(prefix="trusted-demo-") as temporary:
             for profile in profiles:
                 sample, password, dictionary = demo_sample(profile, Path(temporary) / profile)
-                profile_name = ("stego" if profile in ("stego-png", "stego-empty")
+                profile_name = ("stego" if profile in ("stego-png", "stego-empty", "stego-bundle")
                                 else "zip" if profile == "zip-empty" else profile)
                 destination = args.output / profile
                 report = analyze(sample, profile_name, destination, password, dictionary)

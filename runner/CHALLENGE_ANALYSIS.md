@@ -47,10 +47,16 @@ files are uploaded automatically.
 | `zip` | Listing, optional bounded dictionary recovery, and known/empty-passphrase extraction to stdout; multiple members are concatenated into one recovered blob, not unpacked to paths |
 | `carve` | Foremost carving into a disposable working directory; bounded recovered files are exported |
 
-`source=demo` requires no upload. `profile=demo-suite` runs nine cases: all six
+`source=demo` requires no upload. `profile=demo-suite` runs ten cases: all six
 profiles, a second PNG-steganography case, and passwordless steghide/ZIP cases,
-asserting expected markers and exact recovered bytes. Submitted inputs cannot
-select `demo-suite` or the demo compiler helpers.
+plus a ZIP-wrapped stego fixture, asserting expected markers and exact recovered
+bytes. Submitted inputs cannot select `demo-suite` or the demo compiler helpers.
+
+For `stego` and `elf`, a ZIP containing exactly one regular file is automatically
+unwrapped in disposable storage before analysis. Both the original ZIP hash and
+the inner file hash/name are recorded. The uncompressed file has the same 25 MiB
+limit; traversal paths, symlinks and multi-file bundles are rejected. The inner
+file is never committed to the repository or executed.
 
 ## Passwords and dictionaries
 

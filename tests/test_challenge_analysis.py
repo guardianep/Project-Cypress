@@ -2,6 +2,7 @@ import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -80,6 +81,53 @@ class InputContracts(unittest.TestCase):
 
 
 class AnalysisContracts(unittest.TestCase):
+    def test_unwrap_single_file_without_using_member_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                archive.writestr("nested/image.jpg", b"\xff\xd8\xfffixture")
+            path, info = analysis.unwrap_single_file(root / "bundle.zip", root)
+            self.assertEqual(path, root / "member.jpg")
+            self.assertEqual(path.read_bytes(), b"\xff\xd8\xfffixture")
+            self.assertEqual(info["member"], "nested/image.jpg")
+            self.assertFalse((root / "nested").exists())
+
+    def test_unwrap_rejects_multiple_members(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                archive.writestr("a.jpg", b"a")
+                archive.writestr("b.jpg", b"b")
+            with self.assertRaises(ValueError):
+                analysis.unwrap_single_file(root / "bundle.zip", root)
+
+    def test_unwrap_rejects_path_traversal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                archive.writestr("../escape.jpg", b"fixture")
+            with self.assertRaises(ValueError):
+                analysis.unwrap_single_file(root / "bundle.zip", root)
+
+    def test_unwrap_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with zipfile.ZipFile(root / "bundle.zip", "w") as archive:
+                item = zipfile.ZipInfo("link.jpg")
+                item.create_system = 3
+                item.external_attr = 0o120777 << 16
+                archive.writestr(item, "outside")
+            with self.assertRaises(ValueError):
+                analysis.unwrap_single_file(root / "bundle.zip", root)
+
+    def test_unwrap_enforces_uncompressed_size(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with zipfile.ZipFile(root / "bundle.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("large.bin", b"a" * 100)
+            with patch.object(analysis, "MAX_SAMPLE", 10), self.assertRaises(ValueError):
+                analysis.unwrap_single_file(root / "bundle.zip", root)
+
     def test_executor_rejects_shell_and_unknown_programs(self):
         with tempfile.TemporaryDirectory() as temporary:
             for command in ("sh", "bash", "python3", "curl", "./sample.elf"):
