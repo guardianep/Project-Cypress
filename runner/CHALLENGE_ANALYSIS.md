@@ -46,11 +46,13 @@ files are uploaded automatically.
 | `elf` | Static `readelf` headers/symbols and `objdump` disassembly |
 | `zip` | Listing, optional bounded dictionary recovery, and known/empty-passphrase extraction to stdout; multiple members are concatenated into one recovered blob, not unpacked to paths |
 | `carve` | Foremost carving into a disposable working directory; bounded recovered files are exported |
+| `gpg` | Discover a supplied key/message, import into a disposable keyring, optionally recover a challenge passphrase under explicit limits, and export only integrity-verified plaintext |
 
-`source=demo` requires no upload. `profile=demo-suite` runs ten cases: all six
-profiles, a second PNG-steganography case, and passwordless steghide/ZIP cases,
-plus a ZIP-wrapped stego fixture, asserting expected markers and exact recovered
-bytes. Submitted inputs cannot select `demo-suite` or the demo compiler helpers.
+`source=demo` requires no upload. `profile=demo-suite` runs 15 cases: the existing
+10 file-analysis cases plus five GPG cases covering dictionary recovery, a known
+passphrase, an exhausted attempt cap, tampered ciphertext, and an appended
+key/message inside a ZIP-wrapped carrier. Submitted inputs cannot select
+`demo-suite` or the demo compiler helpers.
 
 For `stego` and `elf`, a ZIP containing exactly one regular file is automatically
 unwrapped in disposable storage before analysis. Both the original ZIP hash and
@@ -73,6 +75,59 @@ no default RockYou download and no unbounded brute force. A recovered dictionary
 password can appear in the private analysis artifact, as that is the requested
 result. Dictionary recovery does not automatically rerun extraction with the
 recovered password.
+
+## Bounded GPG recovery
+
+Use only challenge keys that you are authorized to upload and analyze, never
+real personal, work, signing, cryptocurrency, or service keys.
+
+Supported inputs are:
+
+- A GPG/PGP encrypted file, with `key_file` naming a separate inbox-relative
+  private-key file no larger than 1 MiB.
+- A ZIP containing one ASCII-armored private key and one encrypted GPG/PGP file.
+- A carrier image containing an armored private key and an appended ZIP holding
+  the encrypted file, optionally wrapped in one outer ZIP, as in the verified
+  Walk the line sample.
+
+For inspection and one known/empty-passphrase attempt, select `profile=gpg`.
+For explicit dictionary recovery:
+
+```bash
+gh workflow run analyze-challenge.yml \
+  --repo josiahdavegilbert-alt/The-Grand-Combination- --ref main \
+  -f source=inbox -f sample=challenge.zip -f profile=gpg \
+  -f authorized=true -f gpg_attempts=100
+```
+
+- **Default:** `gpg_attempts=1`, which never opens a dictionary. It tries the
+  optional `CTF_SAMPLE_PASSPHRASE` secret or an empty passphrase once.
+- **Opt-in search:** increasing `gpg_attempts` explicitly enables dictionary
+  recovery. The cap includes the initial known/empty attempt; it is not an
+  additional allowance. The hard maximum is 10,000 total attempts.
+- **Dictionary:** optional `wordlist=small-list.txt` uses a selected inbox file
+  capped at 1 MiB. Otherwise the image uses a commit-pinned, SHA-256-verified
+  SecLists common-password dictionary. It is downloaded during image build,
+  never during offline analysis, and is unused at the default attempt limit.
+- **Time:** the search stops after three minutes, possibly before reaching the
+  attempt cap. Each decryption also has a maximum 15-second wall time; import,
+  agent cleanup and fresh-session verification are separately bounded.
+- **Verification:** require exit code 0, `DECRYPTION_OKAY`, and either `GOODMDC`
+  or an authenticated AEAD status. Restart the agent and decrypt again before
+  exporting plaintext; both plaintext hashes must match.
+- **No key disclosure:** use a new temporary keyring, disable key lookups/imports
+  from the network, pass candidate values over stdin, and stop the agent after
+  analysis. The GPG profile omits general strings/hex dumps so key bodies cannot
+  leak through those previews. Private keys and keyring files are not exported.
+- **Results:** `analysis.json` includes a `gpg` object with attempt count, stop
+  reason, integrity/fresh-session verification and plaintext hash. A dictionary-
+  recovered CTF passphrase can appear in the private artifact as the requested
+  result; a supplied repository-secret value is never returned.
+
+Missing keys, exhausted dictionaries, time/attempt limits and failed integrity
+checks remain unresolved results, not successful flag recovery. ZIP traversal,
+symlinks, ambiguous key/message bundles and more than two archive layers are
+rejected. Total decompression is capped at 25 MiB and private-key blocks at 1 MiB.
 
 ## Containment and limits
 

@@ -14,12 +14,20 @@ on:
       profile:
         description: Fixed analysis profile; demo-suite is demo-only
         type: choice
-        options: [demo-suite, triage, stego, java, elf, zip, carve]
+        options: [demo-suite, triage, stego, java, elf, zip, carve, gpg]
         default: demo-suite
       wordlist:
-        description: Optional inbox-relative dictionary for ZIP (max 1 MiB)
+        description: Optional inbox-relative dictionary for ZIP/GPG (max 1 MiB)
         type: string
         default: ""
+      key_file:
+        description: Optional inbox-relative GPG challenge key (max 1 MiB)
+        type: string
+        default: ""
+      gpg_attempts:
+        description: GPG total attempt cap 1..10000; 1 disables dictionary recovery
+        type: string
+        default: "1"
       authorized:
         description: I am authorized to analyze and upload this sample to this private repository
         type: boolean
@@ -50,11 +58,14 @@ jobs:
           PROFILE: ${{ inputs.profile }}
           WORDLIST: ${{ inputs.wordlist }}
           AUTHORIZED: ${{ inputs.authorized }}
+          KEY_FILE: ${{ inputs.key_file }}
+          GPG_ATTEMPTS: ${{ inputs.gpg_attempts }}
         run: |
           python3 scripts/prepare_challenge_analysis.py \
             --stage "$RUNNER_TEMP/ctf-analysis-input" \
             --source "$SOURCE" --sample "$SAMPLE" --profile "$PROFILE" \
-            --wordlist "$WORDLIST" --authorized "$AUTHORIZED"
+            --wordlist "$WORDLIST" --authorized "$AUTHORIZED" \
+            --key-file "$KEY_FILE" --gpg-attempts "$GPG_ATTEMPTS"
           mkdir "$RUNNER_TEMP/ctf-analysis-output"
           chmod 0777 "$RUNNER_TEMP/ctf-analysis-output"
       - name: Build the analysis image without samples or credentials
@@ -64,7 +75,8 @@ jobs:
           context="$RUNNER_TEMP/ctf-analysis-build"
           mkdir -p "$context/scripts" "$context/runner"
           cp tools/challenge-analysis/Dockerfile "$context/Dockerfile"
-          cp scripts/analyze_challenge.py scripts/validate_tools.py "$context/scripts/"
+          cp scripts/analyze_challenge.py scripts/validate_tools.py \
+            scripts/gpg_profile.py "$context/scripts/"
           cp runner/tools.py "$context/runner/"
           docker build --pull --tag ctf-file-analysis "$context"
       - name: Analyze offline as non-root with read-only samples

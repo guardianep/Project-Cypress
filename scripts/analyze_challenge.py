@@ -17,10 +17,13 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-PROFILES = ("triage", "stego", "java", "elf", "zip", "carve")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+PROFILES = ("triage", "stego", "java", "elf", "zip", "carve", "gpg")
 TOOLS = {
     "file", "strings", "exiftool", "binwalk", "xxd", "pngcheck", "zsteg",
     "steghide", "jadx", "objdump", "readelf", "unzip", "fcrackzip", "foremost",
+    "gpg", "gpgconf",
 }
 FIXTURE_BUILDERS = {"gcc", "javac", "jar", "zip"}
 MAX_CAPTURE = 8 * 1024 * 1024
@@ -40,18 +43,25 @@ def child_limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def execute(args, cwd, password="", timeout=120, fixture=False, capture_to=None):
+def execute(args, cwd, password="", timeout=120, fixture=False, capture_to=None,
+            stdin_bytes=None, separate_stderr=False):
     if not args or args[0] not in (TOOLS | FIXTURE_BUILDERS if fixture else TOOLS):
         raise ValueError("Command is not in the fixed analysis allowlist")
     start = time.monotonic()
     result = {
         "tool": args[0], "arguments": [redact(str(a), password) for a in args[1:]],
     }
-    with tempfile.TemporaryFile(dir=cwd) as capture, tempfile.TemporaryFile(dir=cwd) as errors:
+    with (tempfile.TemporaryFile(dir=cwd) as capture,
+          tempfile.TemporaryFile(dir=cwd) as errors,
+          tempfile.TemporaryFile(dir=cwd) as input_file):
+        if stdin_bytes is not None:
+            input_file.write(stdin_bytes)
+            input_file.seek(0)
         try:
             process = subprocess.Popen(
-                [str(a) for a in args], cwd=cwd, stdin=subprocess.DEVNULL,
-                stdout=capture, stderr=errors if capture_to else subprocess.STDOUT,
+                [str(a) for a in args], cwd=cwd,
+                stdin=input_file if stdin_bytes is not None else subprocess.DEVNULL,
+                stdout=capture, stderr=errors if (capture_to or separate_stderr) else subprocess.STDOUT,
                 start_new_session=True, preexec_fn=child_limits,
             )
         except OSError as exc:
@@ -69,7 +79,7 @@ def execute(args, cwd, password="", timeout=120, fixture=False, capture_to=None)
                 pass
             process.wait()
         errors.seek(0)
-        diagnostics = errors.read(MAX_PREVIEW) if capture_to else b""
+        diagnostics = errors.read(MAX_PREVIEW) if (capture_to or separate_stderr) else b""
         size = capture.tell()
         capture.seek(0)
         preview = capture.read(MAX_PREVIEW)
@@ -78,13 +88,15 @@ def execute(args, cwd, password="", timeout=120, fixture=False, capture_to=None)
             with capture_to.open("wb") as destination:
                 shutil.copyfileobj(capture, destination)
     output = preview.decode("utf-8", errors="replace")
-    if diagnostics:
+    if diagnostics and not separate_stderr:
         output += "\n" + diagnostics[:MAX_PREVIEW].decode("utf-8", errors="replace")
     return {
         **result, "status": "timeout" if timed_out else ("ok" if process.returncode == 0 else "tool_error"),
         "exit": process.returncode, "seconds": round(time.monotonic() - start, 3),
         "output": redact(output, password), "captured_bytes": size,
         "preview_truncated": size > MAX_PREVIEW,
+        **({"stderr_preview": redact(diagnostics.decode("utf-8", errors="replace"), password)}
+           if separate_stderr else {}),
     }
 
 
@@ -168,7 +180,7 @@ def export_files(work, paths, output, password):
     return manifest
 
 
-def analyze(sample, profile, output, password="", wordlist=None):
+def analyze(sample, profile, output, password="", wordlist=None, key_file=None, gpg_attempts=1):
     if profile not in PROFILES:
         raise ValueError("Unknown fixed profile")
     if sample.is_symlink() or not sample.is_file() or not 0 < sample.stat().st_size <= MAX_SAMPLE:
@@ -186,20 +198,25 @@ def analyze(sample, profile, output, password="", wordlist=None):
         kind = detect_kind(target)
         results = []
         generated = []
+        gpg_result = None
 
         def run(*args, timeout=120, capture_to=None):
             item = execute(list(args), work, password, timeout, capture_to=capture_to)
             results.append(item)
             return item
 
-        for tool in ("file", "strings", "binwalk"):
-            run(tool, str(target))
-        if kind in ("png", "bmp", "jpeg", "audio", "zip-container"):
-            run("exiftool", str(target))
-        else:
-            results.append({"tool": "exiftool", "status": "skipped",
-                            "reason": "No supported metadata container identified."})
-        run("xxd", "-l", "4096", str(target))
+        run("file", str(target))
+        if profile != "gpg":
+            # A GPG carrier may include an unprotected private key; never copy
+            # its strings/hex contents into a general triage artifact.
+            for tool in ("strings", "binwalk"):
+                run(tool, str(target))
+            if kind in ("png", "bmp", "jpeg", "audio", "zip-container"):
+                run("exiftool", str(target))
+            else:
+                results.append({"tool": "exiftool", "status": "skipped",
+                                "reason": "No supported metadata container identified."})
+            run("xxd", "-l", "4096", str(target))
         if profile == "stego":
             if kind == "png":
                 run("pngcheck", str(target))
@@ -244,6 +261,18 @@ def analyze(sample, profile, output, password="", wordlist=None):
             destination = work / "carved"
             run("foremost", "-i", str(target), "-o", str(destination))
             generated.extend(sorted(destination.rglob("*"))[:MAX_EXPORT_FILES * 2])
+        elif profile == "gpg":
+            from scripts.gpg_profile import analyze_gpg
+            gpg_result, decrypted = analyze_gpg(
+                target, work, execute, password, wordlist, key_file, gpg_attempts,
+            )
+            generated.extend(decrypted)
+            results.append({
+                "tool": "gpg", "status": ("ok" if gpg_result["status"] == "verified"
+                                        else "tool_error" if gpg_result["status"] == "import_failed"
+                                        else "incomplete"),
+                "outcome": gpg_result["status"],
+            })
         exports = export_files(work, generated, output, password)
         errors = sum(item["status"] in ("tool_error", "timeout", "unavailable") for item in results)
         summary = {
@@ -251,8 +280,11 @@ def analyze(sample, profile, output, password="", wordlist=None):
             "sample_sha256": original_hash, "sample_bytes": original_bytes,
             "analyzed_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
             "analyzed_bytes": target.stat().st_size, "bundle": bundle,
-            "status": "completed_with_tool_errors" if errors else "completed",
+            "status": ("completed_with_tool_errors" if errors
+                       else "completed_with_unresolved_gpg" if gpg_result and gpg_result["status"] != "verified"
+                       else "completed"),
             "tool_errors": errors, "tools": results, "recovered": exports,
+            "gpg": gpg_result,
             "bounds": {"preview_bytes_per_tool": MAX_PREVIEW, "export_bytes": MAX_EXPORT,
                        "export_files": MAX_EXPORT_FILES},
         }
@@ -313,6 +345,9 @@ def demo_sample(profile, directory):
     elif profile == "carve":
         sample = directory / "demo.bin"
         sample.write_bytes(b"\0" * 512 + make_png() + b"\0" * 512)
+    elif profile in ("gpg", "gpg-known", "gpg-wrong", "gpg-tampered", "gpg-carrier"):
+        from scripts.gpg_profile import make_demo
+        return make_demo(profile, directory, execute, make_png, FIXTURE_PASSWORD)
     else:
         raise ValueError("Unknown demo profile")
     return sample, password, dictionary
@@ -339,6 +374,16 @@ def check_demo(label, summary, output):
         from scripts.validate_tools import make_png
         if not any(p.read_bytes() == make_png() for p in recovered):
             raise AssertionError("Carving workflow did not recover the exact PNG")
+    if label.startswith("gpg"):
+        crypto = summary["gpg"]
+        if label in ("gpg-wrong", "gpg-tampered"):
+            if crypto["status"] == "verified" or recovered:
+                raise AssertionError("GPG negative control exported unverified plaintext")
+            if label == "gpg-wrong" and crypto["attempts"] != 2:
+                raise AssertionError("GPG attempt cap was not enforced")
+        elif (crypto["status"] != "verified" or not crypto["integrity_verified"]
+              or not any(p.read_bytes() == b"CTF{gpg_workflow_verified}\n" for p in recovered)):
+            raise AssertionError("GPG fixture did not produce integrity-verified plaintext")
 
 
 def isolation_evidence():
@@ -373,14 +418,17 @@ def main():
     (args.output / "runtime.json").write_text(json.dumps(isolation_evidence(), indent=2) + "\n")
     reports = []
     if request.get("source") == "demo":
-        profiles = [*PROFILES, "stego-png", "stego-empty", "zip-empty", "stego-bundle"] if request["profile"] == "demo-suite" else [request["profile"]]
+        profiles = [*PROFILES, "stego-png", "stego-empty", "zip-empty", "stego-bundle",
+                    "gpg-known", "gpg-wrong", "gpg-tampered", "gpg-carrier"] if request["profile"] == "demo-suite" else [request["profile"]]
         with tempfile.TemporaryDirectory(prefix="trusted-demo-") as temporary:
             for profile in profiles:
                 sample, password, dictionary = demo_sample(profile, Path(temporary) / profile)
                 profile_name = ("stego" if profile in ("stego-png", "stego-empty", "stego-bundle")
-                                else "zip" if profile == "zip-empty" else profile)
+                                else "zip" if profile == "zip-empty"
+                                else "gpg" if profile.startswith("gpg") else profile)
                 destination = args.output / profile
-                report = analyze(sample, profile_name, destination, password, dictionary)
+                limit = 2 if profile == "gpg-wrong" else 5 if profile in ("gpg", "gpg-carrier") else 1
+                report = analyze(sample, profile_name, destination, password, dictionary, gpg_attempts=limit)
                 check_demo(profile, report, destination)
                 reports.append({"profile": profile, "status": report["status"],
                                 "tool_errors": report["tool_errors"], "fixture_verified": True})
@@ -392,8 +440,12 @@ def main():
         if hashlib.sha256(sample.read_bytes()).hexdigest() != request["sha256"]:
             raise ValueError("Staged sample hash mismatch")
         dictionary = args.input / "words.txt" if request.get("wordlist") == "words.txt" else None
+        key_file = args.input / "keyfile.asc" if request.get("key_file") == "keyfile.asc" else None
+        if key_file and hashlib.sha256(key_file.read_bytes()).hexdigest() != request["key_sha256"]:
+            raise ValueError("Staged key hash mismatch")
         report = analyze(sample, request["profile"], args.output / "sample",
-                         os.environ.get("CTF_SAMPLE_PASSPHRASE", ""), dictionary)
+                         os.environ.get("CTF_SAMPLE_PASSPHRASE", ""), dictionary,
+                         key_file, request.get("gpg_attempts", 1))
         reports.append({"profile": request["profile"], "status": report["status"],
                         "tool_errors": report["tool_errors"], "fixture_verified": False})
     else:

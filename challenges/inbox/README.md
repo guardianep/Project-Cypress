@@ -9,9 +9,11 @@ Run the **Authorized challenge file analysis** workflow with:
 
 - `source`: `inbox`
 - `sample`: a path relative to this folder, such as `puzzle.png`
-- `profile`: `triage`, `stego`, `java`, `elf`, `zip`, or `carve`
+- `profile`: `triage`, `stego`, `java`, `elf`, `zip`, `carve`, or `gpg`
 - `authorized`: `true`
-- `wordlist`: optional inbox-relative dictionary for ZIP, at most 1 MiB
+- `wordlist`: optional inbox-relative dictionary for ZIP/GPG, at most 1 MiB
+- `key_file`: optional inbox-relative GPG challenge key, at most 1 MiB
+- `gpg_attempts`: default `1` (no dictionary search); explicit hard cap `10000`
 
 Samples must be regular, nonempty files no larger than 25 MiB. Paths may contain
 letters, numbers, underscores, hyphens, dots and slashes; hidden paths, symlinks,
