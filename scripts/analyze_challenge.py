@@ -163,14 +163,12 @@ def analyze(sample, profile, output, password="", wordlist=None):
                 run("zsteg", str(target))
             if kind in ("bmp", "jpeg", "audio"):
                 run("steghide", "info", str(target), "-p", password)
-                if password:
-                    payload = work / "steghide-payload.bin"
-                    result = run("steghide", "extract", "-sf", str(target), "-xf", str(payload), "-p", password)
-                    if result["status"] == "ok":
-                        generated.append(payload)
-                else:
-                    results.append({"tool": "steghide-extract", "status": "skipped",
-                                    "reason": "Set the optional repository passphrase secret for extraction."})
+                payload = work / "steghide-payload.bin"
+                # One empty-passphrase attempt is useful for passwordless CTFs;
+                # this is not a password search.
+                result = run("steghide", "extract", "-sf", str(target), "-xf", str(payload), "-p", password)
+                if result["status"] == "ok":
+                    generated.append(payload)
         elif profile == "java":
             if kind != "zip-container" or target.suffix not in (".jar", ".apk"):
                 raise ValueError("Java profile requires a JAR/APK ZIP container")
@@ -191,14 +189,13 @@ def analyze(sample, profile, output, password="", wordlist=None):
                     raise ValueError("Dictionary must be a regular file no larger than 1 MiB")
                 shutil.copyfile(wordlist, work / "words.txt")
                 run("fcrackzip", "-u", "-D", "-p", "words.txt", str(target))
-            if password:
-                payload = work / "zip-contents.bin"
-                result = run("unzip", "-P", password, "-p", str(target), capture_to=payload)
-                if result["status"] == "ok":
-                    generated.append(payload)
+            payload = work / "zip-contents.bin"
+            result = run("unzip", "-P", password, "-p", str(target), capture_to=payload)
+            if result["status"] == "ok":
+                generated.append(payload)
             if not password and not wordlist:
                 results.append({"tool": "zip-recovery", "status": "skipped",
-                                "reason": "No known passphrase or bounded dictionary supplied."})
+                                "reason": "Only an empty passphrase was tried; no dictionary search requested."})
         elif profile == "carve":
             destination = work / "carved"
             run("foremost", "-i", str(target), "-o", str(destination))
@@ -235,13 +232,13 @@ def demo_sample(profile, directory):
     if profile in ("triage", "stego-png"):
         sample = directory / "demo.png"
         sample.write_bytes(make_png())
-    elif profile == "stego":
+    elif profile in ("stego", "stego-empty"):
         (directory / "cover.bmp").write_bytes(make_bmp())
         (directory / "secret.txt").write_text("CTF{analysis_workflow_stego}\n")
         sample = directory / "demo.bmp"
+        password = FIXTURE_PASSWORD if profile == "stego" else ""
         build("steghide", "embed", "-cf", "cover.bmp", "-ef", "secret.txt",
-              "-sf", "demo.bmp", "-p", FIXTURE_PASSWORD, "-f", "-q")
-        password = FIXTURE_PASSWORD
+              "-sf", "demo.bmp", "-p", password, "-f", "-q")
     elif profile == "java":
         (directory / "Demo.java").write_text(
             'public final class Demo { public static String marker() { return "CTF{analysis_workflow_java}"; } }\n')
@@ -254,13 +251,16 @@ def demo_sample(profile, directory):
             "int main(void) { return fixture_check(0); }\n")
         build("gcc", "-O0", "-g", "-o", "demo.elf", "demo.c")
         sample = directory / "demo.elf"
-    elif profile == "zip":
+    elif profile in ("zip", "zip-empty"):
         (directory / "secret.txt").write_text("CTF{analysis_workflow_zip}\n")
-        build("zip", "-q", "-P", FIXTURE_PASSWORD, "demo.zip", "secret.txt")
+        if profile == "zip":
+            build("zip", "-q", "-P", FIXTURE_PASSWORD, "demo.zip", "secret.txt")
+            dictionary = directory / "words.txt"
+            dictionary.write_text(f"wrong\n{FIXTURE_PASSWORD}\nincorrect\n")
+            password = FIXTURE_PASSWORD
+        else:
+            build("zip", "-q", "demo.zip", "secret.txt")
         sample = directory / "demo.zip"
-        dictionary = directory / "words.txt"
-        dictionary.write_text(f"wrong\n{FIXTURE_PASSWORD}\nincorrect\n")
-        password = FIXTURE_PASSWORD
     elif profile == "carve":
         sample = directory / "demo.bin"
         sample.write_bytes(b"\0" * 512 + make_png() + b"\0" * 512)
@@ -280,11 +280,11 @@ def check_demo(label, summary, output):
     if label in expected and expected[label] not in text:
         raise AssertionError(f"{label}: expected marker was not recovered")
     recovered = [output / item["artifact_path"] for item in summary["recovered"]]
-    if label == "stego" and not any(p.read_bytes() == b"CTF{analysis_workflow_stego}\n" for p in recovered):
+    if label in ("stego", "stego-empty") and not any(p.read_bytes() == b"CTF{analysis_workflow_stego}\n" for p in recovered):
         raise AssertionError("steghide workflow did not recover exact payload")
     if label == "java" and not any(b"CTF{analysis_workflow_java}" in p.read_bytes() for p in recovered):
         raise AssertionError("Java workflow did not recover its marker")
-    if label == "zip" and not any(p.read_bytes() == b"CTF{analysis_workflow_zip}\n" for p in recovered):
+    if label in ("zip", "zip-empty") and not any(p.read_bytes() == b"CTF{analysis_workflow_zip}\n" for p in recovered):
         raise AssertionError("ZIP workflow did not recover exact payload")
     if label == "carve":
         from scripts.validate_tools import make_png
@@ -324,11 +324,12 @@ def main():
     (args.output / "runtime.json").write_text(json.dumps(isolation_evidence(), indent=2) + "\n")
     reports = []
     if request.get("source") == "demo":
-        profiles = [*PROFILES, "stego-png"] if request["profile"] == "demo-suite" else [request["profile"]]
+        profiles = [*PROFILES, "stego-png", "stego-empty", "zip-empty"] if request["profile"] == "demo-suite" else [request["profile"]]
         with tempfile.TemporaryDirectory(prefix="trusted-demo-") as temporary:
             for profile in profiles:
                 sample, password, dictionary = demo_sample(profile, Path(temporary) / profile)
-                profile_name = "stego" if profile == "stego-png" else profile
+                profile_name = ("stego" if profile in ("stego-png", "stego-empty")
+                                else "zip" if profile == "zip-empty" else profile)
                 destination = args.output / profile
                 report = analyze(sample, profile_name, destination, password, dictionary)
                 check_demo(profile, report, destination)

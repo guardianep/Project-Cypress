@@ -119,6 +119,29 @@ class AnalysisContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, self.assertRaises(ValueError):
             analysis.analyze(Path(temporary) / "sample", "bash", Path(temporary) / "out")
 
+    def test_passwordless_stego_uses_one_empty_passphrase(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sample = root / "sample.bmp"
+            sample.write_bytes(b"BMfixture")
+            with patch.object(analysis, "execute", return_value={"status": "ok", "output": ""}) as run:
+                analysis.analyze(sample, "stego", root / "out")
+            extracts = [c.args[0] for c in run.call_args_list
+                        if c.args[0][:2] == ["steghide", "extract"]]
+            self.assertEqual(len(extracts), 1)
+            self.assertEqual(extracts[0][-2:], ["-p", ""])
+
+    def test_unencrypted_zip_does_not_require_secret(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sample = root / "sample.zip"
+            sample.write_bytes(b"PKfixture")
+            with patch.object(analysis, "execute", return_value={"status": "ok", "output": ""}) as run:
+                analysis.analyze(sample, "zip", root / "out")
+            extracts = [c.args[0] for c in run.call_args_list if c.args[0][:2] == ["unzip", "-P"]]
+            self.assertEqual(len(extracts), 1)
+            self.assertEqual(extracts[0][2], "")
+
     def test_profile_commands_are_argument_lists(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

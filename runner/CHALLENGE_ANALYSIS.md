@@ -41,15 +41,16 @@ files are uploaded automatically.
 | Profile | Additional behavior after bounded format/text/signature/hex triage |
 | --- | --- |
 | `triage` | `file`, `strings`, `binwalk`, `xxd`; `exiftool` when a supported metadata container is recognized |
-| `stego` | PNG integrity/LSB checks, BMP LSB checks, and noninteractive steghide inspection for BMP/JPEG/WAV/AU; extraction when a known passphrase is configured |
+| `stego` | PNG integrity/LSB checks, BMP LSB checks, and noninteractive steghide inspection/extraction for BMP/JPEG/WAV/AU; uses the known passphrase or a single empty-passphrase attempt |
 | `java` | JADX decompilation of a JAR/APK ZIP container; fixture validation covers JAR, not arbitrary APK compatibility |
 | `elf` | Static `readelf` headers/symbols and `objdump` disassembly |
-| `zip` | Listing, optional bounded dictionary recovery, and known-passphrase extraction to stdout; multiple members are concatenated into one recovered blob, not unpacked to paths |
+| `zip` | Listing, optional bounded dictionary recovery, and known/empty-passphrase extraction to stdout; multiple members are concatenated into one recovered blob, not unpacked to paths |
 | `carve` | Foremost carving into a disposable working directory; bounded recovered files are exported |
 
-`source=demo` requires no upload. `profile=demo-suite` runs all profiles plus a
-second PNG-steganography case, asserting expected markers and exact recovered
-bytes. Submitted inputs cannot select `demo-suite` or the demo compiler helpers.
+`source=demo` requires no upload. `profile=demo-suite` runs nine cases: all six
+profiles, a second PNG-steganography case, and passwordless steghide/ZIP cases,
+asserting expected markers and exact recovered bytes. Submitted inputs cannot
+select `demo-suite` or the demo compiler helpers.
 
 ## Passwords and dictionaries
 
@@ -57,6 +58,8 @@ For a known steghide/ZIP passphrase, optionally configure the repository Actions
 secret `CTF_SAMPLE_PASSPHRASE`. It is passed only to the analysis container and
 redacted from tool arguments/output in the report. Do not send real passphrases
 through dispatch input fields, issues, filenames or committed wordlists.
+Without a secret, extraction tries the empty passphrase once, which supports
+unencrypted ZIPs and passwordless steghide payloads without any secret setup.
 
 For an authorized ZIP dictionary test, add a small challenge-specific wordlist
 under the inbox and set `wordlist=words.txt`. Its size is capped at 1 MiB; there is
