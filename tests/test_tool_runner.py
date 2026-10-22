@@ -82,6 +82,15 @@ class RunnerContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             tools.crack_zip("note.txt", "../outside.txt")
 
+    def test_custom_wordlist_uses_short_relative_path(self):
+        (self.root / "words.txt").write_text("fixture\n")
+        with patch.object(tools, "IS_WINDOWS", False), patch.object(tools, "_run", return_value="ok") as run:
+            tools.crack_zip("note.txt", "words.txt")
+            self.assertEqual(run.call_args.args[0][4], "words.txt")
+
+    def test_long_wordlist_path_is_explicit(self):
+        self.assertIn("path is too long", tools.crack_zip("note.txt", "a" * 45 + ".txt"))
+
     def test_nonzero_exit_is_explicit(self):
         result = subprocess.CompletedProcess([], 7, b"", b"fixture error")
         with patch.object(subprocess, "run", return_value=result):

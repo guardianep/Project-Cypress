@@ -114,7 +114,11 @@ WORDLIST = "/usr/share/wordlists/rockyou.txt"
 
 def crack_zip(name, wordlist=None):
     path = _safe_path(name)
-    dictionary = _linux_path(_safe_path(wordlist)) if wordlist else WORDLIST
+    # fcrackzip stores -p in a short fixed-length buffer even in dictionary mode.
+    # It runs in CHALLENGES_DIR, so don't needlessly pass a long absolute path.
+    dictionary = _safe_path(wordlist).relative_to(CHALLENGES_DIR).as_posix() if wordlist else WORDLIST
+    if len(dictionary.encode("utf-8")) > 39:
+        return "fcrackzip dictionary path is too long; use a shorter challenge-local wordlist name"
     args = _linux_args("fcrackzip", "-u", "-D", "-p", dictionary, _linux_path(path))
     return _run(args, "fcrackzip", timeout=300)
 

@@ -34,7 +34,7 @@ dependencies fail tests rather than being counted as successful skips.
 | objdump, readelf | Statically inspect a generated ELF and locate a known function/symbol; never execute that ELF |
 | Runner helpers | List/read fixtures and identify a flag-shaped candidate |
 
-Seventeen separate contract tests verify path containment, output containment,
+Nineteen separate contract tests verify path containment, output containment,
 command allowlisting, argument-list execution without a shell, error reporting,
 bounded reads, and Windows versus Linux command construction. Mocked contract
 tests are not counted as proof that external tools execute.
@@ -55,6 +55,9 @@ ordinary output.
 `crack_zip(name, wordlist="tiny-wordlist.txt")` accepts an optional challenge-local
 dictionary. The default remains Kali's `/usr/share/wordlists/rockyou.txt`; the
 GitHub workflow intentionally does not download or depend on that large wordlist.
+Custom dictionary paths are relative to the challenge directory to avoid
+fcrackzip's short filename buffer. Paths longer than 39 UTF-8 bytes are rejected
+with a request to use a shorter challenge-local name.
 
 ## Boundaries
 

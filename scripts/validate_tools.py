@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real, offline capability tests. Generate fixtures; never run challenge binaries."""
+import ast
 import hashlib
 import io
 import json
@@ -204,7 +205,9 @@ class Capabilities(unittest.TestCase):
         output = self.tool("xxd", "message.txt")
         self.assert_success(output)
         self.assertIn("4354 467b", output)
-        self.assertIn("CTF{strings_verif", output)
+        hex_columns = [line.split(":", 1)[1].strip().split("  ", 1)[0]
+                       for line in output.splitlines()]
+        self.assertEqual(bytes.fromhex(" ".join(hex_columns)), (self.root / "message.txt").read_bytes())
 
     def test_fcrackzip_finds_fixture_password(self):
         self.encrypted_zip()
@@ -251,14 +254,19 @@ class Capabilities(unittest.TestCase):
         self.assert_success(output)
         recovered = list((self.root / "checker_src").rglob("Check.java"))
         self.assertEqual(len(recovered), 1, output)
-        text = recovered[0].read_text()
+        text = self.observe("recovered Java source", recovered[0].read_text())
         self.assertIn("accepts(", text)
         self.assertIn("charAt(", text)
-        self.assertRegex(text, r"\^\s*(?:53|0x35)")
+        key_match = re.search(r"\^\s*(0[xX][0-9a-fA-F]+|\d+|'(?:\\.|[^'\\])')", text)
+        self.assertIsNotNone(key_match, text)
+        literal = key_match.group(1)
+        key = ord(ast.literal_eval(literal)) if literal.startswith("'") else int(literal, 0)
+        self.assertEqual(key, 53)
         array = re.search(r"\{(\s*\d+(?:\s*,\s*\d+){5}\s*)\}", text)
         self.assertIsNotNone(array, text)
-        reconstructed = "".join(chr(int(n.strip()) ^ 53) for n in array.group(1).split(","))
+        reconstructed = "".join(chr(int(n.strip()) ^ key) for n in array.group(1).split(","))
         self.assertEqual(reconstructed, JAVA_INPUT)
+        self.observe("input reconstructed from decompiled checker", reconstructed)
 
     def test_objdump_disassembles_elf(self):
         self.build_elf()
