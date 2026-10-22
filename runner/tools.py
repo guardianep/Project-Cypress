@@ -77,7 +77,8 @@ def _run(args, label, timeout=60):
         return f"{label} timed out after {timeout}s"
     except OSError as exc:
         return f"{label} could not start: {exc.strerror or type(exc).__name__}"
-    raw = (result.stdout or b"") + (result.stderr or b"")
+    # WSL writes its warnings to stderr as UTF-16, which leaves NUL bytes between letters. Remove them.
+    raw = (result.stdout or b"") + (result.stderr or b"").replace(b"\x00", b"")
     text = raw.decode("utf-8", errors="replace")
     if result.returncode:
         return f"{label} failed (exit {result.returncode}):\n{text}"[:MAX_TOOL_OUTPUT]
@@ -86,6 +87,15 @@ def _run(args, label, timeout=60):
 
 # Flags the model may pass to objdump. Anything else is refused.
 OBJDUMP_FLAGS = {"-d", "-D", "-s", "-f", "-x", "-h", "-M", "intel", "att", "-j", ".text"}
+
+
+READELF_FLAGS = {"-h", "-S", "-s", "-l", "-a"}
+
+
+def _is_address_arg(arg):
+    """Allow objdump --start-address=0x... / --stop-address=0x... to read one function at a time."""
+    import re
+    return re.fullmatch(r"--(start|stop)-address=0x[0-9a-fA-F]+", arg) is not None
 
 
 def run_tool(command, name):
@@ -99,10 +109,12 @@ def run_tool(command, name):
     tool, extra = parts[0], parts[1:]
     if tool not in ALLOWED_COMMANDS:
         return f"command not allowed: {tool}. Allowed: {sorted(ALLOWED_COMMANDS)}"
-    if extra and tool != "objdump":
-        return f"extra arguments are only allowed for objdump: {command}"
-    if tool == "objdump" and any(a not in OBJDUMP_FLAGS for a in extra):
-        return f"objdump flag not allowed in: {command}. Allowed flags: -d -D -s -f -x -h -M intel -j .text"
+    if extra and tool not in ("objdump", "readelf"):
+        return f"extra arguments are only allowed for objdump and readelf: {command}"
+    if tool == "objdump" and any(a not in OBJDUMP_FLAGS and not _is_address_arg(a) for a in extra):
+        return f"objdump flag not allowed in: {command}. Allowed flags: -d -D -s -f -x -h -M intel -j .text --start-address=0x... --stop-address=0x..."
+    if tool == "readelf" and any(a not in READELF_FLAGS for a in extra):
+        return f"readelf flag not allowed in: {command}. Allowed flags: -h -S -s -l -a"
     path = _safe_path(name)
     if tool in WSL_TOOLS:
         target = _linux_path(path)
@@ -116,7 +128,7 @@ def run_tool(command, name):
             # Flags were validated above. Default to a full disassembly when none are given.
             options = [*extra, target] if extra else ["-d", target]
         elif tool == "readelf":
-            options = ["-h", "-S", "-s", target]
+            options = [*extra, target] if extra else ["-h", "-S", "-s", target]
         else:
             options = [target]
         args = _linux_args(tool, *options)

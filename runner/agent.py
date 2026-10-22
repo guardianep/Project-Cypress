@@ -35,7 +35,7 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
     {"type": "function", "function": {
         "name": "run_tool",
-        "description": "Run an analysis tool on a challenge file. Allowed commands: file, strings, exiftool, binwalk, steghide (info only), zsteg, foremost, pngcheck, xxd, objdump (disassembly; use objdump -d -M intel to read code), readelf (headers/symbols).",
+        "description": "Run an analysis tool on a challenge file. Allowed commands: file, strings, exiftool, binwalk, steghide (info only), zsteg, foremost, pngcheck, xxd, objdump (disassembly; use objdump -d -M intel; to read one function use --start-address=0x... --stop-address=0x...), readelf (headers/symbols; flags -h -S -s -l -a).",
         "parameters": {"type": "object", "properties": {
             "command": {"type": "string"}, "name": {"type": "string"}},
             "required": ["command", "name"]}}},
@@ -109,6 +109,7 @@ def chat(messages):
 
 TARGET = None  # set by solve(): the one challenge file this run may touch
 _doublechecked = set()  # suspicious flags the model has already been asked to re-check
+_last_file = None  # the file the most recent tool call touched
 
 
 def pick_target(challenge_text):
@@ -126,6 +127,9 @@ def same_file(a, b):
 def run_call(call):
     name = call["function"]["name"]
     args = json.loads(call["function"].get("arguments") or "{}")
+    global _last_file
+    if name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java") and args.get("name"):
+        _last_file = args["name"]
     if TARGET and name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java"):
         if not same_file(args.get("name"), TARGET):
             print(f"[side trip] {name} on {args.get('name')} (main target is {TARGET})")
@@ -149,6 +153,12 @@ def run_call(call):
         return try_steghide(args["name"], args.get("passwords", []))
     if name == "report_flag":
         flag = args.get("flag", "")
+        # A flag read from a side file (not the target) gets the same soft double check.
+        if TARGET and _last_file and not same_file(_last_file, TARGET) and flag not in _doublechecked:
+            _doublechecked.add(flag)
+            return (f'Double check before reporting: "{flag}" came from {_last_file}, not the main target {TARGET}. '
+                    f"Go back to {TARGET} and confirm this is the value its check compares the input against. "
+                    "If you are sure it is, call report_flag again with the same value.")
         # Program messages that appear inside the reported text (case insensitive).
         BAD_PHRASES = ("gratz", "congrat", "well done", "you win", "you won", "good job",
                        "wrong password", "usage:", "correct password", "success", "access granted")
