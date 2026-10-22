@@ -10,6 +10,9 @@ jobs:
   capabilities:
     if: github.actor == 'josiahdavegilbert-alt'
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -33,7 +36,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
           path: |
-            capability-result.json
-            capability-evidence.jsonl
-            install-diagnostic.json
-            cypress/screenshots/capabilities/**/*.png
+            website/capability-result.json
+            website/capability-evidence.jsonl
+            website/install-diagnostic.json
+            website/cypress/screenshots/capabilities/**/*.png

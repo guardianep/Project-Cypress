@@ -16,6 +16,9 @@ jobs:
       (github.event.issue.user.login == 'josiahdavegilbert-alt' &&
        github.event.issue.title == '[Cypress] Check authorized homepage'))
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
     timeout-minutes: 10
     permissions:
       contents: read

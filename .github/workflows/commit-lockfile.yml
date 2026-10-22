@@ -7,6 +7,9 @@ jobs:
   retired:
     if: github.actor == 'josiahdavegilbert-alt'
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
     timeout-minutes: 1
     steps:
       - name: Bootstrap retired
