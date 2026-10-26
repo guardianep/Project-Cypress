@@ -1,6 +1,6 @@
 # The-Grand-Combination-
 
-# Project Cypress
+# Project Cypress Code Name: (Decode)
 
 A Cypress-based CTF solver desktop app. Electron GUI, Python tool runner, AI routing between Claude and Gemini, and GitHub logging.
 
