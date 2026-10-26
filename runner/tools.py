@@ -77,36 +77,64 @@ def _run(args, label, timeout=60):
         return f"{label} timed out after {timeout}s"
     except OSError as exc:
         return f"{label} could not start: {exc.strerror or type(exc).__name__}"
-    raw = (result.stdout or b"") + (result.stderr or b"")
+    # WSL writes its warnings to stderr as UTF-16, which leaves NUL bytes between letters. Remove them.
+    raw = (result.stdout or b"") + (result.stderr or b"").replace(b"\x00", b"")
     text = raw.decode("utf-8", errors="replace")
     if result.returncode:
         return f"{label} failed (exit {result.returncode}):\n{text}"[:MAX_TOOL_OUTPUT]
     return text[:MAX_TOOL_OUTPUT] or "(no output)"
 
 
+# Flags the model may pass to objdump. Anything else is refused.
+OBJDUMP_FLAGS = {"-d", "-D", "-s", "-f", "-x", "-h", "-M", "intel", "att", "-j", ".text"}
+
+
+READELF_FLAGS = {"-h", "-S", "-s", "-l", "-a"}
+
+
+def _is_address_arg(arg):
+    """Allow objdump --start-address=0x... / --stop-address=0x... to read one function at a time."""
+    import re
+    return re.fullmatch(r"--(start|stop)-address=0x[0-9a-fA-F]+", arg) is not None
+
+
 def run_tool(command, name):
-    if command not in ALLOWED_COMMANDS:
-        return f"command not allowed: {command}. Allowed: {sorted(ALLOWED_COMMANDS)}"
+    import shlex
+    try:
+        parts = shlex.split(command)
+    except ValueError as e:
+        return f"could not parse command: {e}"
+    if not parts:
+        return "empty command"
+    tool, extra = parts[0], parts[1:]
+    if tool not in ALLOWED_COMMANDS:
+        return f"command not allowed: {tool}. Allowed: {sorted(ALLOWED_COMMANDS)}"
+    if extra and tool not in ("objdump", "readelf"):
+        return f"extra arguments are only allowed for objdump and readelf: {command}"
+    if tool == "objdump" and any(a not in OBJDUMP_FLAGS and not _is_address_arg(a) for a in extra):
+        return f"objdump flag not allowed in: {command}. Allowed flags: -d -D -s -f -x -h -M intel -j .text --start-address=0x... --stop-address=0x..."
+    if tool == "readelf" and any(a not in READELF_FLAGS for a in extra):
+        return f"readelf flag not allowed in: {command}. Allowed flags: -h -S -s -l -a"
     path = _safe_path(name)
-    if command in WSL_TOOLS:
+    if tool in WSL_TOOLS:
         target = _linux_path(path)
-        if command == "steghide":
-            # A bare filename is not a valid steghide subcommand. Empty -p avoids
-            # an interactive prompt; use extract_steghide for a known password.
+        if tool == "steghide":
+            # Only "info" runs here. Passphrase extraction goes through try_steghide or extract_steghide.
             options = ["info", target, "-p", ""]
-        elif command == "foremost":
+        elif tool == "foremost":
             out = _safe_path(f"{path.stem}_carved")
             options = ["-i", target, "-o", _linux_path(out)]
-        elif command == "objdump":
-            options = ["-d", target]
-        elif command == "readelf":
-            options = ["-h", "-S", "-s", target]
+        elif tool == "objdump":
+            # Flags were validated above. Default to a full disassembly when none are given.
+            options = [*extra, target] if extra else ["-d", target]
+        elif tool == "readelf":
+            options = [*extra, target] if extra else ["-h", "-S", "-s", target]
         else:
             options = [target]
-        args = _linux_args(command, *options)
+        args = _linux_args(tool, *options)
     else:
-        args = [command, str(path)]
-    return _run(args, command)
+        args = [tool, *extra, str(path)]
+    return _run(args, tool)
 
 
 WORDLIST = "/usr/share/wordlists/rockyou.txt"
@@ -140,6 +168,47 @@ def extract_zip(name, password):
     args = _linux_args("unzip", "-P", password, "-p", _linux_path(path))
     return _run(args, "unzip")
 
+
+def extract_plain_zip(name):
+    """Unzip an archive with NO password into <stem>_extracted/ inside challenges/ (Python zipfile, no shell)."""
+    import zipfile
+    path = _safe_path(name)
+    out = CHALLENGES_DIR / f"{path.stem}_extracted"
+    out.mkdir(exist_ok=True)
+    root = out.resolve()
+    try:
+        with zipfile.ZipFile(path) as z:
+            for member in z.infolist():
+                target = (out / member.filename).resolve()
+                if target != root and root not in target.parents:
+                    return f"refused: unsafe path inside archive: {member.filename}"
+            z.extractall(out)
+            names = z.namelist()
+    except RuntimeError as e:
+        return f"could not extract (probably password protected): {e}"
+    except zipfile.BadZipFile as e:
+        return f"not a valid zip file: {e}"
+    return f"extracted into {out.name}/: " + ", ".join(names[:40])
+
+
+def try_steghide(name, passwords):
+    """Try each passphrase with steghide extract. Returns the first one that reveals hidden data."""
+    path = _safe_path(name)
+    out = path.parent / f"{path.stem}_steg_out.bin"
+    tried = []
+    for pw in passwords[:50]:
+        if out.exists():
+            out.unlink()
+        args = _linux_args("steghide", "extract", "-sf", _linux_path(path),
+                           "-p", pw, "-xf", _linux_path(out), "-f")
+        _run(args, "steghide", timeout=60)
+        tried.append(repr(pw))
+        if out.exists() and out.stat().st_size > 0:
+            data = out.read_bytes()
+            preview = data[:MAX_OUTPUT].decode("utf-8", errors="replace")
+            return (f"steghide extracted {len(data)} bytes with passphrase {pw!r} "
+                    f"into {out.name}:\n{preview}")
+    return "steghide found nothing with these passphrases: " + ", ".join(tried)
 
 def extract_steghide(name, password):
     """Extract to a fresh, challenge-local file without an interactive prompt."""
