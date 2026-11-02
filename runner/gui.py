@@ -27,8 +27,10 @@ except ImportError:
 HERE = Path(__file__).resolve().parent
 OUTPUT = HERE.parent / "output"
 CHALLENGES = HERE.parent / "challenges"
+REPORTS = HERE.parent / "writeups" / "runs"
 PROMPT_TEMPLATE = "The challenge is {name}. Find the flag. Use the tools and report it when found."
 DEFAULT_PROMPT = PROMPT_TEMPLATE.format(name="ch15.exe")
+WEB_PROMPT_TEMPLATE = "The challenge is a web challenge at {url}. Find the flag. Use http_fetch and cypress_inspect on that site and report it when found."
 
 
 class AgentGUI(BaseTk):
@@ -66,6 +68,15 @@ class AgentGUI(BaseTk):
         tk.Label(self, text="Click a file to make it the main target.", anchor="w",
                  fg="#666").pack(fill="x", padx=10)
 
+        # Web challenge URL
+        urlrow = tk.Frame(self, padx=10, pady=4)
+        urlrow.pack(fill="x")
+        tk.Label(urlrow, text="Web URL:").pack(side="left")
+        self.url = tk.Entry(urlrow, font=("Segoe UI", 10))
+        self.url.pack(side="left", fill="x", expand=True, padx=8)
+        self.url.bind("<Return>", lambda e: self.use_url())
+        tk.Button(urlrow, text="Use URL", width=12, command=self.use_url).pack(side="left")
+
         # Prompt and run controls
         top = tk.Frame(self, padx=10, pady=8)
         top.pack(fill="x")
@@ -86,6 +97,7 @@ class AgentGUI(BaseTk):
         tk.Button(bottom, text="Clear", command=lambda: self.log.delete("1.0", "end")).pack(side="left")
         tk.Button(bottom, text="Open output folder", command=self.open_output).pack(side="left", padx=6)
         tk.Button(bottom, text="Open challenges folder", command=self.open_challenges).pack(side="left")
+        tk.Button(bottom, text="Open reports", command=self.open_reports).pack(side="left", padx=6)
         self.status = tk.Label(bottom, text="Ready", anchor="w")
         self.status.pack(side="left", padx=10)
 
@@ -137,6 +149,16 @@ class AgentGUI(BaseTk):
         sel = self.listbox.curselection()
         if sel:
             self.select_target(self.files[sel[0]])
+
+    def use_url(self):
+        url = self.url.get().strip()
+        if not url:
+            return
+        if "://" not in url:
+            url = "http://" + url
+        self.prompt.delete(0, "end")
+        self.prompt.insert(0, WEB_PROMPT_TEMPLATE.format(url=url))
+        self.status.config(text="Web challenge prompt set")
 
     def clear_files(self):
         """Clears the list only. Files stay in the challenges folder."""
@@ -195,6 +217,10 @@ class AgentGUI(BaseTk):
 
     def open_challenges(self):
         self._open(CHALLENGES)
+
+    def open_reports(self):
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        self._open(REPORTS)
 
 
 if __name__ == "__main__":

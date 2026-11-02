@@ -8,3 +8,4 @@ challenges/inbox/*
 output/
 __pycache__/
 /tool-validation/
+tools/web/results/
