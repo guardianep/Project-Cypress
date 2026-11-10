@@ -11,6 +11,10 @@ jobs:
     if: github.actor == 'guardianep'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        containers: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -21,7 +25,7 @@ jobs:
           package-manager-cache: false
       - name: Install locked dependencies
         run: npm ci
-      - name: Run and record example specs
+      - name: Run and record example specs in parallel
         env:
           CYPRESS_RECORD_KEY: ${{ secrets.CYPRESS_RECORD_KEY }}
-        run: npx cypress run --record --config projectId=bqcsk9
+        run: npx cypress run --record --parallel --ci-build-id "${{ github.run_id }}" --group "example-specs" --config projectId=bqcsk9
