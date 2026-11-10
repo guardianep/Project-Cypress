@@ -1,0 +1,61 @@
+name: Cypress Cloud report
+
+on:
+  workflow_dispatch:
+    inputs:
+      report_id:
+        description: 'Report type (e.g. test-details, flaky-test-details, status-per-build-over-time)'
+        default: 'test-details'
+        required: true
+      start_date:
+        description: 'Start date yyyy-MM-dd (blank = 7 days ago)'
+        required: false
+      branch:
+        description: 'Only this commit branch (optional)'
+        required: false
+      export_format:
+        description: 'csv, json or xlsx'
+        default: 'csv'
+        required: true
+  push:
+    branches: [feat/cloud-report]
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download report from Cypress Cloud
+        env:
+          API_KEY: ${{ secrets.DATA_EXTRACT_API }}
+          REPORT_ID: ${{ inputs.report_id || 'test-details' }}
+          START_DATE: ${{ inputs.start_date }}
+          BRANCH: ${{ inputs.branch }}
+          FORMAT: ${{ inputs.export_format || 'csv' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$API_KEY" ]; then echo "DATA_EXTRACT_API secret is empty"; exit 1; fi
+          START="${START_DATE:-$(date -u -d '7 days ago' +%F)}"
+          mkdir -p report
+          OUT="report/${REPORT_ID}-${START}.${FORMAT}"
+          ARGS=(--data-urlencode "token=${API_KEY}" --data-urlencode "report_id=${REPORT_ID}" \
+                --data-urlencode "export_format=${FORMAT}" --data-urlencode "start_date=${START}")
+          if [ -n "$BRANCH" ]; then ARGS+=(--data-urlencode "branch=${BRANCH}"); fi
+          CODE=$(curl -sS -G -o "$OUT" -w '%{http_code}' "${ARGS[@]}" https://cloud.cypress.io/enterprise-reporting/report)
+          echo "HTTP status: $CODE"
+          if [ "$CODE" != "200" ]; then
+            echo "Report request failed. Response (first 500 bytes):"; head -c 500 "$OUT"; echo
+            exit 1
+          fi
+          echo "Saved $OUT ($(wc -c < "$OUT") bytes, $(wc -l < "$OUT") lines)"
+          { echo "### Cypress Cloud report: ${REPORT_ID}"; echo "Start date: ${START}"; echo "Lines: $(wc -l < "$OUT")"; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save report file
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cypress-cloud-report
+          path: report/
+          if-no-files-found: error
+          retention-days: 14
