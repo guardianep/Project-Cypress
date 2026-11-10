@@ -14,3 +14,4 @@ _quarantine/
 cypress/screenshots/
 cypress/videos/
 cypress/downloads/
+tools/web/results/

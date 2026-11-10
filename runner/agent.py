@@ -9,11 +9,14 @@ from tools import (
     crack_zip, decompile_java, extract_plain_zip, extract_steghide, extract_zip, find_flags,
     list_files, read_file, run_tool, try_steghide,
 )
+from web_tools import cypress_inspect, http_fetch, set_scope
 
 # Combo names (or model IDs) to try in order. If one fails, the next one is used.
 MODELS = ["high-availability", "freessstack"]
 MAX_STEPS = 20
 LAST_MODEL = None  # name of the model that sent the latest reply
+LOG_PATH = None  # set by start_run_log
+STEPS = []  # tool calls of the current run, used for the end-of-run report
 
 SYSTEM = (
     "You are a CTF solver. Inspect the challenge files with the tools, one step at a time. "
@@ -71,19 +74,38 @@ TOOLS = [
             "passwords": {"type": "array", "items": {"type": "string"}}},
             "required": ["name", "passwords"]}}},
     {"type": "function", "function": {
+        "name": "http_fetch",
+        "description": "Send an HTTP request to the web challenge site (only that host is allowed). Use it to read page source, JS files, robots.txt, API endpoints, response headers and Set-Cookie. url may be a full URL or a path like /login. Long bodies are paged: pass offset to read further.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"},
+            "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "OPTIONS"]},
+            "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+            "body": {"type": "string"},
+            "offset": {"type": "integer"}},
+            "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "cypress_inspect",
+        "description": "Open the web challenge page in a real browser through Cypress, optionally run actions, and return the rendered page, cookies, localStorage, sessionStorage, console output and network requests. Actions run in order: click {selector}, type {selector, text} (use {enter} to submit), eval {code} (JavaScript run in the page, returns its value), wait {ms}. Use this when the page depends on JavaScript. Only the challenge host is allowed.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"},
+            "actions": {"type": "array", "items": {"type": "object", "properties": {
+                "type": {"type": "string", "enum": ["click", "type", "eval", "wait"]},
+                "selector": {"type": "string"}, "text": {"type": "string"},
+                "code": {"type": "string"}, "ms": {"type": "integer"}},
+                "required": ["type"]}}},
+            "required": ["url"]}}},
+    {"type": "function", "function": {
         "name": "report_flag",
         "description": "Call this once you have found the flag.",
         "parameters": {"type": "object", "properties": {"flag": {"type": "string"}}, "required": ["flag"]}}},
 ]
 
 
-def _post(model, messages):
-    body = json.dumps({
-        "model": model,
-        "messages": messages,
-        "tools": TOOLS,
-        "max_tokens": 1000,
-    }).encode("utf-8")
+def _post(model, messages, use_tools=True):
+    payload = {"model": model, "messages": messages, "max_tokens": 1000}
+    if use_tools:
+        payload["tools"] = TOOLS
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{OMNIROUTE_BASE_URL}/chat/completions",
         data=body,
@@ -93,12 +115,12 @@ def _post(model, messages):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def chat(messages):
+def chat(messages, use_tools=True):
     global LAST_MODEL
     last_error = None
     for model in MODELS:
         try:
-            data = _post(model, messages)
+            data = _post(model, messages, use_tools)
             LAST_MODEL = data.get("model", model)
             return data["choices"][0]["message"]
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, ValueError) as e:
@@ -117,6 +139,13 @@ def pick_target(challenge_text):
     import re
     m = re.search(r"[\w\-./]+\.[A-Za-z0-9]+", challenge_text)
     return m.group(0) if m else None
+
+
+def find_web_url(text):
+    """Return the first http(s) URL in the prompt, or None. Web challenges are scoped to this site."""
+    import re
+    m = re.search(r"https?://[^\s\"'<>]+", text or "")
+    return m.group(0).rstrip(".,;)") if m else None
 
 
 def same_file(a, b):
@@ -151,6 +180,10 @@ def run_call(call):
         return extract_plain_zip(args["name"])
     if name == "try_steghide":
         return try_steghide(args["name"], args.get("passwords", []))
+    if name == "http_fetch":
+        return http_fetch(args["url"], args.get("method", "GET"), args.get("headers"), args.get("body"), args.get("offset", 0))
+    if name == "cypress_inspect":
+        return cypress_inspect(args["url"], args.get("actions"))
     if name == "report_flag":
         flag = args.get("flag", "")
         # A flag read from a side file (not the target) gets the same soft double check.
@@ -188,10 +221,23 @@ def trim_result(text):
     return head + f"\n...[trimmed {len(text) - MAX_RESULT_CHARS} chars]"
 
 
-def solve(challenge_text):
+def _solve(challenge_text):
     global TARGET
+    STEPS.clear()
     TARGET = pick_target(challenge_text)
+    web_url = find_web_url(challenge_text)
+    if web_url:
+        set_scope(web_url)
+        TARGET = None  # a web challenge has no main file
+        print(f"[web target] {web_url}")
     system = SYSTEM
+    if web_url:
+        system += (
+            f" This is a web challenge at {web_url}. Use http_fetch to read the raw source, scripts, "
+            "robots.txt and headers, and cypress_inspect when the page needs JavaScript or clicks. "
+            "You may only touch that one site. Look in page source, comments, JS, cookies, storage, "
+            "console output and API responses for the flag."
+        )
     if TARGET:
         system += (
             f" Your main target is {TARGET}. Work on it first and mostly stay on it. "
@@ -228,6 +274,7 @@ def solve(challenge_text):
                 _seen_calls[key] = True
                 result = run_call(call)
             print(f"[{step}] {name} -> {str(result)[:200]}")
+            STEPS.append({"step": step, "tool": name, "args": call["function"].get("arguments") or "", "result": str(result)})
             if name == "report_flag":
                 if str(result).startswith("Double check"):
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": str(result)})
@@ -236,6 +283,88 @@ def solve(challenge_text):
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": trim_result(result)})
     print("stopped: hit the step limit")
     return None
+
+
+def _report_name(challenge_text):
+    import datetime
+    import re
+    web = find_web_url(challenge_text)
+    if TARGET:
+        base = TARGET
+    elif web:
+        base = web.split("://", 1)[1]
+    else:
+        base = "run"
+    base = re.sub(r"[^\w.-]+", "_", base).strip("_")[:60] or "run"
+    return f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}_{base}.md"
+
+
+def _narrative(challenge_text, flag):
+    """Ask the model for a short plain-English account of how the run went. Returns None if it can't."""
+    steps = "\n\n".join(
+        f"Step {s['step']}: {s['tool']} {s['args'][:300]}\nResult: {s['result'][:500]}" for s in STEPS
+    ) or "(no tool calls)"
+    if flag:
+        ask = (f"The reported flag is: {flag}\n\nIn 4 to 8 sentences, explain how the flag was found. "
+               "Name the key evidence (file, function, address, header, cookie, endpoint) and the order of the steps that mattered.")
+    else:
+        ask = ("No flag was found. In 3 to 6 sentences, say what was tried, what was learned, "
+               "and what to try next.")
+    prompt = f"Challenge prompt: {challenge_text}\n\nTool steps:\n{steps}\n\n{ask}\nPlain text only. Do not call tools."
+    try:
+        msg = chat([
+            {"role": "system", "content": "You write short, factual CTF writeups."},
+            {"role": "user", "content": prompt},
+        ], use_tools=False)
+        return (msg.get("content") or "").strip() or None
+    except Exception:
+        return None
+
+
+def write_report(challenge_text, flag):
+    import datetime
+    from pathlib import Path
+    out_dir = Path(__file__).parent.parent / "writeups" / "runs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / _report_name(challenge_text)
+    story = _narrative(challenge_text, flag) or "(the model could not write a summary; see the steps below)"
+    lines = [
+        f"# Run report: {'SOLVED' if flag else 'NOT SOLVED'}",
+        "",
+        f"- Date: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        f"- Challenge prompt: {challenge_text}",
+        f"- Result: {flag or 'no flag found'}",
+        f"- Tool steps: {len(STEPS)}",
+        f"- Model: {LAST_MODEL or 'unknown'}",
+        f"- Full log: {LOG_PATH}" if LOG_PATH else "- Full log: (none)",
+        "",
+        "## How it went",
+        "",
+        story,
+        "",
+        "## Steps",
+        "",
+    ]
+    for s in STEPS:
+        result = s["result"].replace("```", "` ` `")
+        if len(result) > 800:
+            result = result[:800] + f"\n...[{len(s['result']) - 800} more chars in the full log]"
+        lines += [f"### {s['step']}. {s['tool']}", "", f"Arguments: `{s['args'][:300]}`", "", "```text", result, "```", ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def solve(challenge_text):
+    """Run the agent, then always write a report of how the run went."""
+    flag = None
+    try:
+        flag = _solve(challenge_text)
+        return flag
+    finally:
+        try:
+            print(f"[report] {write_report(challenge_text, flag)}")
+        except Exception as e:
+            print(f"[report] could not write report: {e}")
 
 
 class _Tee:
@@ -253,6 +382,7 @@ class _Tee:
 
 
 def start_run_log(target):
+    global LOG_PATH
     import datetime
     from pathlib import Path
     out_dir = Path(__file__).parent.parent / "output"
@@ -262,6 +392,7 @@ def start_run_log(target):
     path = out_dir / f"{stamp}_{safe}.log"
     log = open(path, "w", encoding="utf-8")
     sys.stdout = _Tee(sys.stdout, log)
+    LOG_PATH = path
     print(f"[log] {path}")
     return path
 
