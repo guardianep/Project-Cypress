@@ -50,6 +50,15 @@ jobs:
             echo "Report request failed. Response (first 500 bytes):"; head -c 500 "$OUT"; echo
             exit 1
           fi
+          if head -c 200 "$OUT" | grep -qi '<html\|<!doctype'; then
+            echo "::error::Cypress Cloud returned a web page instead of report data (check plan or API key)"; exit 1
+          fi
+          ROWS=$(( $(wc -l < "$OUT") - 1 ))
+          if [ "$FORMAT" = "csv" ]; then
+            echo "::notice title=Cypress Cloud report::${REPORT_ID} since ${START}: ${ROWS} data rows. Columns: $(head -1 "$OUT" | cut -c1-300)"
+          else
+            echo "::notice title=Cypress Cloud report::${REPORT_ID} since ${START}: $(wc -c < "$OUT") bytes"
+          fi
           echo "Saved $OUT ($(wc -c < "$OUT") bytes, $(wc -l < "$OUT") lines)"
           { echo "### Cypress Cloud report: ${REPORT_ID}"; echo "Start date: ${START}"; echo "Lines: $(wc -l < "$OUT")"; } >> "$GITHUB_STEP_SUMMARY"
       - name: Save report file
