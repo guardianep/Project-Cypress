@@ -8,4 +8,10 @@ challenges/inbox/*
 output/
 __pycache__/
 /tool-validation/
+
+_old/
+_quarantine/
+cypress/screenshots/
+cypress/videos/
+cypress/downloads/
 tools/web/results/
