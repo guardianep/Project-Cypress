@@ -1,6 +1,7 @@
 const { defineConfig } = require('cypress')
 
 module.exports = defineConfig({
+  projectId: 'bqcsk9',
   video: false,
   screenshotOnRunFailure: false,
   e2e: {

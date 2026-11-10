@@ -1,0 +1,32 @@
+name: Cypress Cloud recording
+
+on:
+  push:
+    branches: [feat/cypress-cloud-recording]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.23.3'
+          package-manager-cache: false
+      - name: Install dependencies
+        run: npm ci
+      - name: Record smoke test to Cypress Cloud
+        run: npx cypress run --record --spec cypress/e2e/smoke.cy.js
+        env:
+          CYPRESS_RECORD_KEY: ${{ secrets.CYPRESS_RECORD_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_INFO_REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
