@@ -142,6 +142,20 @@ The output should show a `model:` line matching one of your combo's models.
 
 ---
 
+## Getting sample challenges
+
+This repo does not ship any challenge files, and it never will. Download your own and put them in the `challenges/` folder, which is git ignored.
+
+Good places to get free practice challenges:
+
+- **Root-Me** (root-me.org): large library of crackmes, stego, forensics and web challenges
+- **picoCTF** (picoctf.org): beginner friendly, with a permanent practice archive
+- **OverTheWire** (overthewire.org): wargames you play over SSH
+- **CTFtime** (ctftime.org): links to past competitions, many with downloadable files and writeups
+- Any other platform or event you are allowed to play on
+
+Only use files you have the right to use, follow each platform's rules, and never commit the files, your flags or your passwords. Solved challenges get a writeup in `writeups/` instead.
+
 ## Running the agent
 
 Place your challenge file in the `challenges/` folder (git-ignored), then run from `runner/`:
