@@ -4,3 +4,6 @@
 challenges/
 output/
 __pycache__/
+
+*.bak
+*.bak[0-9]*
