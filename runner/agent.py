@@ -11,6 +11,23 @@ from tools import (
 )
 from web_tools import cypress_inspect, http_fetch, set_scope
 
+# Optional C2 lab tools. Only present if the operator has configured them (see
+# ADVERSARY_LAB.md); the agent gets read-only status calls directly, and can only
+# *request* a state-changing action -- a human must approve it in the GUI before
+# anything runs. See c2_queue.py.
+try:
+    import caldera_client
+except Exception:
+    caldera_client = None
+try:
+    import sliver_client
+except Exception:
+    sliver_client = None
+try:
+    import c2_queue
+except Exception:
+    c2_queue = None
+
 # Combo names (or model IDs) to try in order. If one fails, the next one is used.
 MODELS = ["high-availability", "freessstack"]
 MAX_STEPS = 20
@@ -98,6 +115,44 @@ TOOLS = [
         "name": "report_flag",
         "description": "Call this once you have found the flag.",
         "parameters": {"type": "object", "properties": {"flag": {"type": "string"}}, "required": ["flag"]}}},
+    {"type": "function", "function": {
+        "name": "caldera_list_adversaries",
+        "description": "List adversary profiles on the lab Caldera server. Read-only.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "caldera_list_operations",
+        "description": "List operations on the lab Caldera server. Read-only.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "caldera_request_operation",
+        "description": "Request starting a Caldera operation against an adversary you name. This does NOT run it -- it only queues a request. A human must approve it in the C2 Lab Tools window before anything executes, and this run will not see the outcome. Only use this if the challenge prompt itself is specifically about adversary emulation in this lab; it is unrelated to normal CTF challenges.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "adversary_id": {"type": "string"}, "group": {"type": "string"}},
+            "required": ["name", "adversary_id"]}}},
+    {"type": "function", "function": {
+        "name": "sliver_list_sessions",
+        "description": "List active sessions on the lab Sliver server. Read-only.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "sliver_list_jobs",
+        "description": "List listener jobs on the lab Sliver server. Read-only.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "sliver_list_implants",
+        "description": "List implant profiles on the lab Sliver server. Read-only.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "sliver_request_listener",
+        "description": "Request starting a Sliver listener (e.g. kind='mtls'). This does NOT run it -- it only queues a request. A human must approve it in the C2 Lab Tools window before anything executes, and this run will not see the outcome. Only use this if the challenge prompt itself is specifically about adversary emulation in this lab; it is unrelated to normal CTF challenges.",
+        "parameters": {"type": "object", "properties": {
+            "kind": {"type": "string"}, "lhost": {"type": "string"}, "lport": {"type": "integer"}},
+            "required": ["kind"]}}},
+    {"type": "function", "function": {
+        "name": "sliver_request_implant",
+        "description": "Request generating a Sliver implant. This does NOT run it -- it only queues a request. A human must approve it in the C2 Lab Tools window before anything executes, and this run will not see the outcome. Only use this if the challenge prompt itself is specifically about adversary emulation in this lab; it is unrelated to normal CTF challenges.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "os_name": {"type": "string"}, "arch": {"type": "string"}, "c2_url": {"type": "string"}},
+            "required": ["name", "os_name", "arch", "c2_url"]}}},
 ]
 
 
@@ -130,6 +185,7 @@ def chat(messages, use_tools=True):
 
 
 TARGET = None  # set by solve(): the one challenge file this run may touch
+CHALLENGE_TEXT = ""  # set by _solve(): the original prompt, for C2 request context
 _doublechecked = set()  # suspicious flags the model has already been asked to re-check
 _last_file = None  # the file the most recent tool call touched
 
@@ -151,6 +207,40 @@ def find_web_url(text):
 def same_file(a, b):
     import os
     return os.path.basename(a or "") == os.path.basename(b or "")
+
+
+# name -> (client module, function name). Checked lazily so a misconfigured or absent
+# client never crashes the agent loop -- it returns an error string instead, same as
+# every other tool in tools.py.
+_C2_STATUS_CALLS = {
+    "caldera_list_adversaries": ("caldera_client", "list_adversaries"),
+    "caldera_list_operations": ("caldera_client", "list_operations"),
+    "sliver_list_sessions": ("sliver_client", "list_sessions"),
+    "sliver_list_jobs": ("sliver_client", "list_jobs"),
+    "sliver_list_implants": ("sliver_client", "list_implants"),
+}
+
+
+def _c2_status_call(name):
+    module_name, func_name = _C2_STATUS_CALLS[name]
+    module = caldera_client if module_name == "caldera_client" else sliver_client
+    if module is None:
+        return f"{module_name} is not configured (see ADVERSARY_LAB.md)."
+    try:
+        return getattr(module, func_name)()
+    except Exception as exc:
+        return f"{name} failed: {type(exc).__name__}: {exc}"
+
+
+def _c2_submit(kind, req_args):
+    if c2_queue is None:
+        return "c2_queue is not available."
+    try:
+        rid = c2_queue.submit(kind, req_args, context=CHALLENGE_TEXT)
+    except Exception as exc:
+        return f"could not queue request: {type(exc).__name__}: {exc}"
+    return (f"Request queued (id={rid}). It will not run until a human approves it in the "
+            "C2 Lab Tools window. This run will not see the outcome.")
 
 
 def run_call(call):
@@ -184,6 +274,18 @@ def run_call(call):
         return http_fetch(args["url"], args.get("method", "GET"), args.get("headers"), args.get("body"), args.get("offset", 0))
     if name == "cypress_inspect":
         return cypress_inspect(args["url"], args.get("actions"))
+    if name in ("caldera_list_adversaries", "caldera_list_operations", "sliver_list_sessions",
+                "sliver_list_jobs", "sliver_list_implants"):
+        return _c2_status_call(name)
+    if name == "caldera_request_operation":
+        req_args = {"name": args["name"], "adversary_id": args["adversary_id"], "group": args.get("group", "lab")}
+        return _c2_submit("caldera_operation", req_args)
+    if name == "sliver_request_listener":
+        req_args = {"kind": args["kind"], "lhost": args.get("lhost", "127.0.0.1"), "lport": args.get("lport")}
+        return _c2_submit("sliver_listener", req_args)
+    if name == "sliver_request_implant":
+        req_args = {"name": args["name"], "os_name": args["os_name"], "arch": args["arch"], "c2_url": args["c2_url"]}
+        return _c2_submit("sliver_implant", req_args)
     if name == "report_flag":
         flag = args.get("flag", "")
         # A flag read from a side file (not the target) gets the same soft double check.
@@ -222,9 +324,10 @@ def trim_result(text):
 
 
 def _solve(challenge_text):
-    global TARGET
+    global TARGET, CHALLENGE_TEXT
     STEPS.clear()
     TARGET = pick_target(challenge_text)
+    CHALLENGE_TEXT = challenge_text
     web_url = find_web_url(challenge_text)
     if web_url:
         set_scope(web_url)

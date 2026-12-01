@@ -17,3 +17,5 @@ tools/web/results/
 *.bak[0-9]*
 .claude/
 .qwen/
+
+runner/c2_requests.json

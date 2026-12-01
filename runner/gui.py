@@ -32,6 +32,10 @@ try:
     import sliver_client
 except Exception:
     sliver_client = None
+try:
+    import c2_queue
+except Exception:
+    c2_queue = None
 
 HERE = Path(__file__).resolve().parent
 OUTPUT = HERE.parent / "output"
@@ -239,24 +243,27 @@ class AgentGUI(BaseTk):
 class C2ToolsWindow(tk.Toplevel):
     """Caldera/Sliver controls for the user's own lab, gated by a session checkbox.
 
-    The agent process never calls caldera_client or sliver_client; nothing here changes
-    that. The checkbox below only controls what this human-operated window will do, and
-    it resets to unchecked every time this window opens -- it is never saved to disk.
-    Any action that changes server state (start a listener, generate an implant, start
-    an operation) still pops its own confirmation dialog naming exactly what will run,
-    in addition to the checkbox. Listing sessions/jobs/implants/operations is read-only
-    and only needs the checkbox.
+    The agent (agent.py) has read-only access to list_adversaries/list_operations and
+    list_sessions/list_jobs/list_implants, and can *request* a state-changing action
+    (start an operation, start a listener, generate an implant) -- but a request only
+    gets queued (see c2_queue.py). It never executes until approved below. The checkbox
+    controls what this window itself will run; it resets to unchecked every time this
+    window opens and is never saved to disk. Approving or denying a queued request also
+    requires the checkbox, and still pops its own confirmation dialog naming exactly what
+    will run. The buttons in the Caldera/Sliver panels below call the same functions
+    directly (for the human operator's own use), also behind the checkbox and a dialog.
     """
 
     def __init__(self, parent):
         super().__init__(parent)
         self.title("C2 Lab Tools -- Caldera / Sliver")
-        self.geometry("640x560")
+        self.geometry("640x700")
         self.enabled = tk.BooleanVar(value=False)
         self.controls = []  # widgets toggled by the checkbox
+        self._pending = []  # last loaded list of pending requests
 
         warn = ("These act on your own lab Caldera/Sliver servers only (see ADVERSARY_LAB.md).\n"
-                "The CTF agent never gets access to this, checkbox or not.")
+                "The CTF agent can only queue a request below; it cannot approve or run one.")
         tk.Label(self, text=warn, fg="#a00", justify="left", wraplength=600).pack(
             fill="x", padx=10, pady=(10, 4))
 
@@ -265,20 +272,73 @@ class C2ToolsWindow(tk.Toplevel):
             variable=self.enabled, command=self.on_toggle,
         ).pack(anchor="w", padx=10, pady=4)
 
+        self._build_pending(self)
+
         nb = tk.Frame(self)
         nb.pack(fill="both", expand=True, padx=10, pady=4)
         self._build_caldera(nb)
         self._build_sliver(nb)
 
-        self.output = scrolledtext.ScrolledText(self, font=("Consolas", 9), height=10, wrap="word")
+        self.output = scrolledtext.ScrolledText(self, font=("Consolas", 9), height=8, wrap="word")
         self.output.pack(fill="both", expand=True, padx=10, pady=(4, 10))
 
         self.on_toggle()  # start disabled
+        self.refresh_pending()
+        self._poll_pending()
 
     # ---- layout helpers ----
     def _track(self, widget):
         self.controls.append(widget)
         return widget
+
+    def _build_pending(self, parent):
+        box = tk.LabelFrame(parent, text="Pending agent requests (require your approval)", padx=8, pady=6)
+        box.pack(fill="x", padx=10, pady=(0, 4))
+        self.pending_list = tk.Listbox(box, height=4, font=("Consolas", 9))
+        self.pending_list.pack(fill="x")
+        row = tk.Frame(box)
+        row.pack(fill="x", pady=(4, 0))
+        tk.Button(row, text="Refresh", command=self.refresh_pending).pack(side="left")
+        self._track(tk.Button(row, text="Approve selected", command=lambda: self.resolve_selected(True))).pack(side="left", padx=6)
+        self._track(tk.Button(row, text="Deny selected", command=lambda: self.resolve_selected(False))).pack(side="left")
+
+    def refresh_pending(self):
+        self.pending_list.delete(0, "end")
+        if c2_queue is None:
+            self._pending = []
+            self.pending_list.insert("end", "c2_queue could not be imported.")
+            return
+        self._pending = c2_queue.list_requests(status="pending")
+        if not self._pending:
+            self.pending_list.insert("end", "(no pending requests)")
+            return
+        for r in self._pending:
+            self.pending_list.insert(
+                "end", f"{r['id']}  {r['kind']}  {r['args']}  -- from: {r['context'][:60]!r}")
+
+    def _poll_pending(self):
+        self.refresh_pending()
+        self.after(5000, self._poll_pending)
+
+    def resolve_selected(self, approve):
+        sel = self.pending_list.curselection()
+        if not sel or not self._pending or sel[0] >= len(self._pending):
+            self.log("ERROR: select a pending request first.")
+            return
+        entry = self._pending[sel[0]]
+        verb = "Approve" if approve else "Deny"
+        if not self.confirm(f"{verb} {entry['kind']} request {entry['args']}\nfrom: {entry['context'][:200]!r}?"):
+            self.log("Cancelled.")
+            return
+
+        def work():
+            try:
+                result = c2_queue.resolve(entry["id"], approve)
+                self.after(0, lambda: (self.log(f"{verb}d {entry['id']}: {result}"), self.refresh_pending()))
+            except Exception as exc:
+                self.after(0, lambda: self.log(f"ERROR resolving {entry['id']}: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _build_caldera(self, parent):
         box = tk.LabelFrame(parent, text="Caldera", padx=8, pady=6)

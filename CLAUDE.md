@@ -35,6 +35,11 @@ file, strings, exiftool, binwalk, steghide, zsteg, foremost, pngcheck, xxd, objd
 - Solved: ch15.exe (32-bit Windows crackme). Found by static analysis. The password is in the check function at 0x401726. Writeup still to do.
 - Stego test image (ctf_lsb_test.png) and password-protected zip (secret.zip) are handled by the agent.
 - Friend's repo (The-Grand-Combination-) is merged into this repo as of 2026-12-01. Push only to the remote named `cypress`. Never push to `origin` or `friend`.
+- The agent now has lab C2 tools (Caldera/Sliver): read-only status calls run directly, but
+  anything that changes server state only gets queued in `runner/c2_requests.json` and needs
+  a human to approve it in the GUI's C2 Lab Tools window. See `runner/ADVERSARY_LAB.md`,
+  `runner/c2_queue.py`. Never add a tool that lets the agent call `create_operation`,
+  `start_listener`, or `generate_implant` directly.
 - Optional: model combo cleanup, can wait.
 
 ## Next steps
