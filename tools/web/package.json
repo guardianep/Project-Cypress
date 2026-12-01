@@ -1,0 +1,8 @@
+{
+  "name": "cypress-web-tools",
+  "private": true,
+  "description": "Cypress project used by runner/web_tools.py to inspect web CTF challenges",
+  "devDependencies": {
+    "cypress": "^16.2.1"
+  }
+}
