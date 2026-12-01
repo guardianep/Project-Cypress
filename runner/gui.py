@@ -14,7 +14,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, scrolledtext
+from tkinter import filedialog, messagebox, scrolledtext
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -23,6 +23,15 @@ try:
 except ImportError:
     BaseTk = tk.Tk
     HAS_DND = False
+
+try:
+    import caldera_client
+except Exception:
+    caldera_client = None
+try:
+    import sliver_client
+except Exception:
+    sliver_client = None
 
 HERE = Path(__file__).resolve().parent
 OUTPUT = HERE.parent / "output"
@@ -98,10 +107,14 @@ class AgentGUI(BaseTk):
         tk.Button(bottom, text="Open output folder", command=self.open_output).pack(side="left", padx=6)
         tk.Button(bottom, text="Open challenges folder", command=self.open_challenges).pack(side="left")
         tk.Button(bottom, text="Open reports", command=self.open_reports).pack(side="left", padx=6)
+        tk.Button(bottom, text="C2 Lab Tools...", command=self.open_c2_tools).pack(side="left", padx=6)
         self.status = tk.Label(bottom, text="Ready", anchor="w")
         self.status.pack(side="left", padx=10)
 
         self.after(100, self.pump)
+
+    def open_c2_tools(self):
+        C2ToolsWindow(self)
 
     # ---- file handling ----
     def on_drop(self, event):
@@ -221,6 +234,222 @@ class AgentGUI(BaseTk):
     def open_reports(self):
         REPORTS.mkdir(parents=True, exist_ok=True)
         self._open(REPORTS)
+
+
+class C2ToolsWindow(tk.Toplevel):
+    """Caldera/Sliver controls for the user's own lab, gated by a session checkbox.
+
+    The agent process never calls caldera_client or sliver_client; nothing here changes
+    that. The checkbox below only controls what this human-operated window will do, and
+    it resets to unchecked every time this window opens -- it is never saved to disk.
+    Any action that changes server state (start a listener, generate an implant, start
+    an operation) still pops its own confirmation dialog naming exactly what will run,
+    in addition to the checkbox. Listing sessions/jobs/implants/operations is read-only
+    and only needs the checkbox.
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("C2 Lab Tools -- Caldera / Sliver")
+        self.geometry("640x560")
+        self.enabled = tk.BooleanVar(value=False)
+        self.controls = []  # widgets toggled by the checkbox
+
+        warn = ("These act on your own lab Caldera/Sliver servers only (see ADVERSARY_LAB.md).\n"
+                "The CTF agent never gets access to this, checkbox or not.")
+        tk.Label(self, text=warn, fg="#a00", justify="left", wraplength=600).pack(
+            fill="x", padx=10, pady=(10, 4))
+
+        tk.Checkbutton(
+            self, text="I own this lab and want to enable these controls for this window",
+            variable=self.enabled, command=self.on_toggle,
+        ).pack(anchor="w", padx=10, pady=4)
+
+        nb = tk.Frame(self)
+        nb.pack(fill="both", expand=True, padx=10, pady=4)
+        self._build_caldera(nb)
+        self._build_sliver(nb)
+
+        self.output = scrolledtext.ScrolledText(self, font=("Consolas", 9), height=10, wrap="word")
+        self.output.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+
+        self.on_toggle()  # start disabled
+
+    # ---- layout helpers ----
+    def _track(self, widget):
+        self.controls.append(widget)
+        return widget
+
+    def _build_caldera(self, parent):
+        box = tk.LabelFrame(parent, text="Caldera", padx=8, pady=6)
+        box.pack(fill="x", pady=(0, 8))
+        row = tk.Frame(box)
+        row.pack(fill="x")
+        self._track(tk.Button(row, text="List adversaries", command=self.caldera_list_adversaries)).pack(side="left")
+        self._track(tk.Button(row, text="List operations", command=self.caldera_list_operations)).pack(side="left", padx=6)
+
+        row2 = tk.Frame(box)
+        row2.pack(fill="x", pady=(6, 0))
+        tk.Label(row2, text="Operation name:").pack(side="left")
+        self.op_name = self._track(tk.Entry(row2, width=14))
+        self.op_name.pack(side="left", padx=4)
+        tk.Label(row2, text="Adversary id:").pack(side="left")
+        self.op_adversary = self._track(tk.Entry(row2, width=20))
+        self.op_adversary.pack(side="left", padx=4)
+        self._track(tk.Button(row2, text="Start operation", command=self.caldera_start_operation)).pack(side="left", padx=6)
+
+    def _build_sliver(self, parent):
+        box = tk.LabelFrame(parent, text="Sliver", padx=8, pady=6)
+        box.pack(fill="x")
+        row = tk.Frame(box)
+        row.pack(fill="x")
+        self._track(tk.Button(row, text="List sessions", command=self.sliver_list_sessions)).pack(side="left")
+        self._track(tk.Button(row, text="List jobs", command=self.sliver_list_jobs)).pack(side="left", padx=6)
+        self._track(tk.Button(row, text="List implants", command=self.sliver_list_implants)).pack(side="left")
+
+        row2 = tk.Frame(box)
+        row2.pack(fill="x", pady=(6, 0))
+        tk.Label(row2, text="Listener kind:").pack(side="left")
+        self.listener_kind = self._track(tk.Entry(row2, width=8))
+        self.listener_kind.insert(0, "mtls")
+        self.listener_kind.pack(side="left", padx=4)
+        tk.Label(row2, text="lhost:").pack(side="left")
+        self.listener_host = self._track(tk.Entry(row2, width=12))
+        self.listener_host.insert(0, "127.0.0.1")
+        self.listener_host.pack(side="left", padx=4)
+        tk.Label(row2, text="lport:").pack(side="left")
+        self.listener_port = self._track(tk.Entry(row2, width=8))
+        self.listener_port.pack(side="left", padx=4)
+        self._track(tk.Button(row2, text="Start listener", command=self.sliver_start_listener)).pack(side="left", padx=6)
+
+        row3 = tk.Frame(box)
+        row3.pack(fill="x", pady=(6, 0))
+        tk.Label(row3, text="Name:").pack(side="left")
+        self.implant_name = self._track(tk.Entry(row3, width=10))
+        self.implant_name.pack(side="left", padx=4)
+        tk.Label(row3, text="OS:").pack(side="left")
+        self.implant_os = self._track(tk.Entry(row3, width=8))
+        self.implant_os.insert(0, "linux")
+        self.implant_os.pack(side="left", padx=4)
+        tk.Label(row3, text="Arch:").pack(side="left")
+        self.implant_arch = self._track(tk.Entry(row3, width=8))
+        self.implant_arch.insert(0, "amd64")
+        self.implant_arch.pack(side="left", padx=4)
+        tk.Label(row3, text="C2 URL:").pack(side="left")
+        self.implant_c2url = self._track(tk.Entry(row3, width=18))
+        self.implant_c2url.insert(0, "mtls://127.0.0.1:8888")
+        self.implant_c2url.pack(side="left", padx=4)
+        self._track(tk.Button(row3, text="Generate implant", command=self.sliver_generate_implant)).pack(side="left", padx=6)
+
+    def on_toggle(self):
+        state = "normal" if self.enabled.get() else "disabled"
+        for w in self.controls:
+            w.config(state=state)
+
+    # ---- output / async plumbing ----
+    def log(self, text):
+        self.output.insert("end", text.rstrip() + "\n")
+        self.output.see("end")
+
+    def run_async(self, fn, label):
+        self.log(f"--- {label} ---")
+
+        def work():
+            try:
+                result = fn()
+                self.after(0, lambda: self.log(str(result)))
+            except Exception as exc:
+                self.after(0, lambda: self.log(f"ERROR: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def confirm(self, summary):
+        return messagebox.askyesno(
+            "Confirm C2 action",
+            f"{summary}\n\nThis changes state on your lab server. Continue?",
+            parent=self,
+        )
+
+    # ---- Caldera actions ----
+    def caldera_list_adversaries(self):
+        if caldera_client is None:
+            self.log("ERROR: caldera_client could not be imported.")
+            return
+        self.run_async(caldera_client.list_adversaries, "Caldera: list adversaries")
+
+    def caldera_list_operations(self):
+        if caldera_client is None:
+            self.log("ERROR: caldera_client could not be imported.")
+            return
+        self.run_async(caldera_client.list_operations, "Caldera: list operations")
+
+    def caldera_start_operation(self):
+        if caldera_client is None:
+            self.log("ERROR: caldera_client could not be imported.")
+            return
+        name = self.op_name.get().strip()
+        adversary = self.op_adversary.get().strip()
+        if not name or not adversary:
+            self.log("ERROR: operation name and adversary id are both required.")
+            return
+        if not self.confirm(f"Start Caldera operation {name!r} against adversary {adversary!r}?"):
+            self.log("Cancelled.")
+            return
+        self.run_async(lambda: caldera_client.create_operation(name, adversary), f"Caldera: start operation {name}")
+
+    # ---- Sliver actions ----
+    def sliver_list_sessions(self):
+        if sliver_client is None:
+            self.log("ERROR: sliver_client could not be imported.")
+            return
+        self.run_async(sliver_client.list_sessions, "Sliver: list sessions")
+
+    def sliver_list_jobs(self):
+        if sliver_client is None:
+            self.log("ERROR: sliver_client could not be imported.")
+            return
+        self.run_async(sliver_client.list_jobs, "Sliver: list jobs")
+
+    def sliver_list_implants(self):
+        if sliver_client is None:
+            self.log("ERROR: sliver_client could not be imported.")
+            return
+        self.run_async(sliver_client.list_implants, "Sliver: list implants")
+
+    def sliver_start_listener(self):
+        if sliver_client is None:
+            self.log("ERROR: sliver_client could not be imported.")
+            return
+        kind = self.listener_kind.get().strip() or "mtls"
+        host = self.listener_host.get().strip() or "127.0.0.1"
+        port_text = self.listener_port.get().strip()
+        port = int(port_text) if port_text else None
+        if not self.confirm(f"Start Sliver {kind} listener on {host}" + (f":{port}" if port else "") + "?"):
+            self.log("Cancelled.")
+            return
+        self.run_async(
+            lambda: sliver_client.start_listener(kind, lhost=host, lport=port, confirm=True),
+            f"Sliver: start {kind} listener on {host}",
+        )
+
+    def sliver_generate_implant(self):
+        if sliver_client is None:
+            self.log("ERROR: sliver_client could not be imported.")
+            return
+        name = self.implant_name.get().strip()
+        os_name = self.implant_os.get().strip()
+        arch = self.implant_arch.get().strip()
+        c2_url = self.implant_c2url.get().strip()
+        if not all((name, os_name, arch, c2_url)):
+            self.log("ERROR: name, OS, arch and C2 URL are all required.")
+            return
+        if not self.confirm(f"Generate implant {name!r} for {os_name}/{arch} calling back to {c2_url}?"):
+            self.log("Cancelled.")
+            return
+        self.run_async(
+            lambda: sliver_client.generate_implant(name, os_name, arch, c2_url, confirm=True),
+            f"Sliver: generate implant {name}",
+        )
 
 
 if __name__ == "__main__":
