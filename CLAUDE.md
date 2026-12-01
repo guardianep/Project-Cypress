@@ -1,5 +1,7 @@
 # Project Cypress: working notes for Claude Code
 
+Start here: read HANDOFF.md first. It has the current state, which remotes to push to, and the open decisions.
+
 ## What this is
 A CTF solver. A local model (via OmniRoute) picks tools, the Python runner executes them, and results go back to the model until it reports a flag. Repo: guardianep/Project-Cypress (private).
 
@@ -23,23 +25,22 @@ The first filename-looking token in the prompt is the main target (`[target] ...
 - Tool output stored in history is capped at 4000 characters (`MAX_RESULT_CHARS`). Identical tool calls return "already ran" instead of re-running.
 - `RESULT: no flag found` means the run ended without `report_flag`, either by hitting `MAX_STEPS` or by a model reply with no flag. Check the log above it.
 - Known weakness: the model is bad at decoding raw binaries from hex dumps. For crackmes, add `objdump -d -M intel` to the allowed `run_tool` commands and have the model read the check function.
-- Backups of earlier agent.py versions are agent.py.bak through agent.py.bak4. Ignore them, or delete once the current version is stable.
+- agent.py.bak* and tools.py.bak* are old broken backups from a local model. They are git ignored. Ignore them or delete them.
 
 ## Allowed analysis commands (run_tool)
-file, strings, exiftool, binwalk, steghide, zsteg, foremost, pngcheck, xxd. Plus `jadx` for .jar and .apk (`sudo apt install jadx` in Kali).
+file, strings, exiftool, binwalk, steghide, zsteg, foremost, pngcheck, xxd, objdump, readelf. Plus `jadx` for .jar and .apk (`sudo apt install jadx` in Kali).
 
 ## Status
 - Solved and accepted on Root-Me: ch1, ch2.
 - Solved: ch15.exe (32-bit Windows crackme). Found by static analysis. The password is in the check function at 0x401726. Writeup still to do.
 - Stego test image (ctf_lsb_test.png) and password-protected zip (secret.zip) are handled by the agent.
-- Friend's repo: waiting on GitHub access before deciding whether to merge or keep the website separate.
+- Friend's repo (The-Grand-Combination-) is merged into this repo as of 2026-12-01. Push only to the remote named `cypress`. Never push to `origin` or `friend`.
 - Optional: model combo cleanup, can wait.
 
 ## Next steps
 1. Add a per-run log file to output/ (full tool output for each run).
 2. Write writeups/ch15.md (include the disassembly excerpt for the check function).
-3. Add objdump to the run_tool allowlist.
-4. Add Ghidra headless if objdump isn't enough.
+3. Add Ghidra headless if objdump isn't enough.
 
 ## Rules for this repo
 - Never commit challenge files or output/. Both are git ignored.
