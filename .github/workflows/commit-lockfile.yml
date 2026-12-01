@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   retired:
-    if: github.actor == 'josiahdavegilbert-alt'
+    if: github.actor == 'guardianep'
     runs-on: ubuntu-24.04
     defaults:
       run:

@@ -11,9 +11,9 @@ concurrency:
 jobs:
   homepage:
     if: >-
-      github.actor == 'josiahdavegilbert-alt' &&
+      github.actor == 'guardianep' &&
       (github.event_name == 'workflow_dispatch' ||
-      (github.event.issue.user.login == 'josiahdavegilbert-alt' &&
+      (github.event.issue.user.login == 'guardianep' &&
        github.event.issue.title == '[Cypress] Check authorized homepage'))
     runs-on: ubuntu-24.04
     defaults:

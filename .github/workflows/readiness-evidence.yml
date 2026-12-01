@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   readiness:
-    if: github.actor == 'josiahdavegilbert-alt' && github.triggering_actor == 'josiahdavegilbert-alt' && github.repository == 'josiahdavegilbert-alt/cypress-lab-cloud'
+    if: github.actor == 'guardianep' && github.triggering_actor == 'guardianep' && github.repository == 'guardianep/Project-Cypress'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   capabilities:
-    if: github.actor == 'josiahdavegilbert-alt'
+    if: github.actor == 'guardianep'
     runs-on: ubuntu-24.04
     defaults:
       run:
