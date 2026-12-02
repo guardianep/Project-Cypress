@@ -65,6 +65,96 @@ WEB_PROMPTS = {
 
 
 MODES = [("CTF flag hunt", "ctf"), ("Passive recon", "recon"), ("Blue team", "blue"), ("Red team (analysis)", "red")]
+
+# What each mode button actually does. Kept here (not derived from agent.py at runtime) so opening the
+# window never depends on agent.py's own imports (config.py, which requires an OmniRoute key to be set).
+# If a mode's behavior in agent.py changes, update this text to match -- it's the one thing in this file
+# that can silently drift out of sync with reality, since nothing enforces it.
+MODE_INFO = [
+    ("CTF flag hunt (ctf)",
+     "Looks for a flag. Ends when the model calls report_flag, or the step limit is hit.",
+     ["Files: list_files, read_file, run_tool, crack_zip, extract_zip/extract_plain_zip, extract_steghide, "
+      "try_steghide, decompile_java (hidden only if the prompt is a URL and doesn't also ask for files)",
+      "Built-in helpers: read_range, grep_files, file_hashes, checksec, notes, decode, hash_identify, rsa_solve",
+      "Kali programs: pcap, memory, disk, r2_run, gdb_static, stegseek_crack, john_crack",
+      "Web (if the prompt has a URL): http_fetch, http_download, cypress_inspect, cloak_check, sample_page "
+      "-- follows redirects to new hosts by default",
+      "Network (if the prompt names a host, e.g. a URL or 'nc host port'): nmap_scan, ffuf_scan -- ONLY "
+      "against that one host; refuses anything else, including localhost/this machine",
+      "Caldera/Sliver lab tools (if configured) -- read-only status, or request-only for anything that "
+      "changes server state"]),
+    ("Passive recon (recon)",
+     "No flag hunt. Investigates ONE website and ends by calling report_findings with an IOC table the "
+     "tool builds from what was actually fetched (hosts, lookalikes, downloads, redirects, Cloudflare "
+     "tokens, a user-agent cloak check run automatically before the model starts).",
+     ["Web only: http_fetch, http_download, cypress_inspect, cloak_check, sample_page",
+      "Stays on the one host named in the prompt; does NOT follow redirects to other hosts unless the "
+      "prompt says so",
+      "No path guessing, no forms, no logins, no nmap_scan/ffuf_scan, no Caldera/Sliver -- this mode is for "
+      "a site you do NOT control, so it only reads what the site itself links, loads or redirects to"]),
+    ("Blue team (blue)",
+     "Same passive recon as above, but the findings are written for a defender: each indicator gets a "
+     "severity, a detection/blocking idea, and a next step.",
+     ["Same tool access as Passive recon -- no active techniques, same single-host lock"]),
+    ("Red team (analysis) (red)",
+     "Same passive recon as above, but the findings are written as an adversary-perspective breakdown of "
+     "how the site is built and what it targets. Still analysis of fetched evidence only.",
+     ["Same tool access as Passive recon -- no active techniques, same single-host lock",
+      "Does not exploit, probe, or reach anything the site does not itself link to"]),
+]
+
+
+class Tooltip:
+    """A small borderless popup that appears near a widget on hover and follows the widget's lifetime.
+    Used for the mode info (i) icon; general-purpose enough for any other hover help later."""
+
+    def __init__(self, widget, build_body):
+        self.widget = widget
+        self.build_body = build_body  # called with the popup Frame to fill in; lets each use differ
+        self.win = None
+        widget.bind("<Enter>", self.show)
+        widget.bind("<Leave>", self.hide)
+        widget.bind("<Button-1>", self.toggle)  # also works with a tap/click, not just hover
+
+    def show(self, _event=None):
+        if self.win is not None:
+            return
+        x = self.widget.winfo_rootx()
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.win = tk.Toplevel(self.widget)
+        self.win.wm_overrideredirect(True)
+        self.win.wm_geometry(f"+{x}+{y}")
+        self.win.configure(bg=BORDER)
+        body = tk.Frame(self.win, bg=PANEL, padx=1, pady=1)
+        body.pack(padx=1, pady=1)  # 1px BORDER-coloured frame behind it reads as a thin outline
+        inner = tk.Frame(body, bg=PANEL, padx=14, pady=12)
+        inner.pack()
+        self.build_body(inner)
+        self.win.bind("<Leave>", self.hide)
+
+    def hide(self, _event=None):
+        if self.win is not None:
+            self.win.destroy()
+            self.win = None
+
+    def toggle(self, _event=None):
+        self.hide() if self.win is not None else self.show()
+
+
+def _build_mode_info_body(parent):
+    tk.Label(parent, text="What each mode does", bg=PANEL, fg=TEXT,
+            font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(0, 8))
+    for title, summary, tools in MODE_INFO:
+        tk.Label(parent, text=title, bg=PANEL, fg=ACCENT, font=("Segoe UI Semibold", 10),
+                anchor="w", justify="left").pack(anchor="w", pady=(6, 1))
+        tk.Label(parent, text=summary, bg=PANEL, fg=TEXT, font=UI_FONT, anchor="w", justify="left",
+                wraplength=420).pack(anchor="w")
+        for line in tools:
+            tk.Label(parent, text="• " + line, bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                    justify="left", wraplength=400).pack(anchor="w", padx=(10, 0))
+    tk.Label(parent, text="Every tool can be turned off per-mode-group in Settings. Nothing here ever "
+                         "runs a challenge binary.", bg=PANEL, fg=MUTED, font=("Segoe UI", 9, "italic"),
+            anchor="w", justify="left", wraplength=420).pack(anchor="w", pady=(10, 0))
 # Leading tags the GUI puts on the prompt: [mode: x], [follow: on|off], [files: on]. agent.py reads them.
 TAGS_RE = re.compile(r"^(\[(?:mode|follow|files):\s*\w+\]\s*)+")
 
@@ -119,10 +209,12 @@ def make_button(parent, text, command, primary=False, **kw):
 
 
 def make_section(parent, title):
-    """A small muted heading above a group of controls."""
+    """A small muted heading above a group of controls. side='left' (not the default 'top') so a caller
+    can pack something else, like an info icon, beside it on the same row afterward."""
     wrap = tk.Frame(parent, bg=BG)
     wrap.pack(fill="x", pady=(10, 0))
-    tk.Label(wrap, text=title.upper(), bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(0, 4))
+    tk.Label(wrap, text=title.upper(), bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(
+        side="left", anchor="w", pady=(0, 4))
     return wrap
 
 
@@ -221,7 +313,11 @@ class AgentGUI(BaseTk):
         make_button(urlrow, "Use URL", self.use_url).pack(side="left")
 
         # Mode buttons: they tag the prompt as "[mode: x]", which agent.py reads.
-        make_section(outer, "Mode")
+        mode_header = make_section(outer, "Mode")
+        info_icon = tk.Label(mode_header, text="ⓘ", bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"),
+                             cursor="hand2")
+        info_icon.pack(side="left", padx=(6, 0))
+        Tooltip(info_icon, _build_mode_info_body)
         modes = tk.Frame(outer, bg=BG)
         modes.pack(fill="x")
         self.mode = tk.StringVar(value=self.cfg.get("default_mode", "ctf"))
