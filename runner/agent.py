@@ -1,5 +1,6 @@
 """CTF agent loop: the model picks tools, we run them, feed results back, until it reports a flag."""
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -9,7 +10,9 @@ from tools import (
     crack_zip, decompile_java, extract_plain_zip, extract_steghide, extract_zip, find_flags,
     list_files, read_file, run_tool, try_steghide,
 )
-from web_tools import cypress_inspect, http_fetch, set_scope
+from web_tools import (
+    cloak_check, cypress_inspect, http_download, http_fetch, pin_url, sample_page, set_scope,
+)
 
 # Optional C2 lab tools. Only present if the operator has configured them (see
 # ADVERSARY_LAB.md); the agent gets read-only status calls directly, and can only
@@ -29,7 +32,7 @@ except Exception:
     c2_queue = None
 
 # Combo names (or model IDs) to try in order. If one fails, the next one is used.
-MODELS = ["high-availability", "freessstack"]
+MODELS = ["free-stack"]  # freAI still routes through the broken Antigravity provider; free-stack confirmed working 2026-12-01
 MAX_STEPS = 20
 LAST_MODEL = None  # name of the model that sent the latest reply
 LOG_PATH = None  # set by start_run_log
@@ -43,6 +46,176 @@ SYSTEM = (
     "or success message (for example Gratz, Congrats, Correct, Well done, You win), it is probably "
     "a message the program prints, not the flag. Go back and find the value the program compares the input against."
 )
+
+WEB_SYSTEM = (
+    "You are a CTF solver working on ONE web challenge at {url}. Work only on that site, using http_fetch "
+    "(raw source, scripts, robots.txt, headers, API endpoints) and cypress_inspect (when the page needs "
+    "JavaScript or clicks). Look in page source, comments, JS, cookies, storage, console output and API "
+    "responses for the flag. The flag can be on a page the site redirects to: http_fetch follows redirects "
+    "to other hosts, so read the final page, its headers and its scripts too. "
+    "Fetch every in-scope script the page loads before drawing conclusions, and "
+    "state only what the fetched evidence supports. Hosts that are out of scope cannot be fetched: list them "
+    "as findings instead of guessing what they do. Do not look at, list or open local challenge files: they belong to other "
+    "challenges and are unrelated to this run. When you find the flag, call report_flag with the exact flag text. "
+    "Before you call report_flag, double check the value."
+)
+
+# Tools that touch the local challenges folder. They are removed from web runs.
+FILE_TOOLS = {
+    "list_files", "read_file", "run_tool", "crack_zip", "extract_steghide", "extract_zip",
+    "decompile_java", "extract_plain_zip", "try_steghide",
+}
+# Phrases in the prompt that switch local files back on for a run that also has a URL.
+_FILES_OK_RE = re.compile(
+    r"\b(challenges?\s+(folder|files?)|local\s+files?|files?\s+too|"
+    r"also\s+(use|check|read|look\s+at)\s+(the\s+)?files?)\b", re.I)
+WEB_ONLY = False  # set by _solve(): True when the prompt has a URL and does not ask for local files
+
+# Recon mode: a web prompt about investigating a site (blue team, IOCs) has no flag to find.
+RECON_SYSTEM = (
+    "You are a blue team analyst doing PASSIVE reconnaissance of ONE website: {url}. There is no flag. "
+    "Your goal is a findings report: indicators of compromise (domains and hosts, the redirect chain with "
+    "each hop's URL and parameters, ID and token formats, script URLs with their sha256, server stack from "
+    "headers, language and kit hints) and what each one suggests. Rules: only fetch URLs the site itself "
+    "links to, loads or redirects to, starting from the given URL. Do NOT guess paths (no /.env, /flag, "
+    "/admin, /api probing), do not submit forms and do not try to log in. Use http_fetch for pages, "
+    "http_download for each script (it saves the file, hashes it and scans it locally, so you do not page "
+    "big files), and cypress_inspect only if the page needs JavaScript. If cypress_inspect and http_fetch "
+    "disagree (status, content), report that as a finding. State only what fetched evidence supports and "
+    "label guesses as guesses. Hosts outside the site cannot be fetched: list them. A cloak check "
+    "(same URL with four user agents) is run for you first; compare it with what cypress_inspect sees. "
+    "Report indicators only: no generic filler such as framework names, CDN or DDoS-protection remarks, "
+    "and do not list common services (Google, Cloudflare, jsDelivr .net, share links) as attacker "
+    "infrastructure; do flag lookalike domains. Describe tracking precisely: a random ID kept in "
+    "localStorage is a visitor ID, not fingerprinting; use that word only if the code shows canvas, WebGL, "
+    "audio or hardware/user-agent hashing. Do not call a redirect target the 'primary destination' unless "
+    "the evidence shows it is the main path. integrity=sha512-... values on third-party scripts are "
+    "not indicators. Copy URLs exactly from the prompt or from fetched pages; never retype a long random "
+    "path from memory. A redirect target found only inside a script is unverified. "
+    "The tool builds the indicator tables itself and appends them to the report, so do not repeat them. "
+    "When done, call report_findings once with a short analyst summary (6 to 12 sentences): what the site "
+    "does, the evidence for each claim, what is unverified, and what to check next. Use sample_page once if "
+    "the page content or redirect target might vary between visits."
+)
+_RECON_RE = re.compile(r"\b(recon\w*|blue\s*team|iocs?|indicators?|osint|threat\s*intel\w*)\b", re.I)
+RECON = False  # set by _solve()
+_findings_rejects = 0  # how many too-short report_findings calls were sent back this run
+
+
+def _collect_iocs():
+    """Indicator tables built in code from the tool results, so a weak model cannot blank the report."""
+    import urllib.parse
+    hosts, files, hops, tokens, cloak, src_redirects, fragments = {}, [], [], [], [], [], {}
+    host_re = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9-]+)*\.[a-z]{2,}$")
+    for s in STEPS:
+        res = s["result"]
+        for line in res.splitlines():
+            if re.match(r"^'.+' x\d+, first:", line):
+                continue  # keyword snippets are cut mid-string, so URLs in them can be truncated
+            for u in re.findall(r"https?://[^\s\"'<>\\)]{4,200}", line):
+                h = (urllib.parse.urlsplit(u).hostname or "").lower()
+                if h and h not in ("127.0.0.1", "localhost") and host_re.match(h):
+                    tld = h.rsplit(".", 1)[-1]
+                    if len(tld) == 2 or tld in _COMMON_TLDS:
+                        hosts[h] = hosts.get(h, 0) + 1
+                    else:
+                        # e.g. hm.baid: a URL the script builds from pieces, cut off in the source
+                        fragments[h] = fragments.get(h, 0) + 1
+            m = re.search(r"source redirect \(UNVERIFIED, not followed\): (.+)", line)
+            if m:
+                src_redirects.append(m.group(1).strip()[:400])
+            if "followed redirect to" in line or "redirect NOT followed" in line or line.startswith("Location:"):
+                hops.append(line.strip()[:300])
+            m = re.search(r"Cloudflare Web Analytics token: (\w+)", line)
+            if m:
+                tokens.append(m.group(1))
+            # Also catch it in rendered HTML from cypress_inspect (single or double quotes, or &quot;).
+            tokens += re.findall(r"token(?:\"|&quot;|')?\s*:\s*(?:\"|&quot;|')?([0-9a-f]{32})", line)
+        if s["tool"] == "cloak_check":
+            cloak.append(res)
+        if s["tool"] == "http_download":
+            url = re.search(r"^GET (\S+) -> (\d+)", res, re.M)
+            size = re.search(r"^bytes: (\d+)", res, re.M)
+            digest = re.search(r"^sha256: (\w+)", res, re.M)
+            if url and digest:
+                files.append((url.group(1), url.group(2), size.group(1) if size else "?", digest.group(1)))
+    groups = {"review": [], "lookalike": [], "common": []}
+    for h, n in sorted(hosts.items(), key=lambda kv: -kv[1]):
+        groups[_classify_host(h)].append(f"- {h} ({n}x)")
+    out = ["### Hosts to review (not a known common service)", ""] + (groups["review"][:40] or ["- (none)"])
+    out += ["", "### Possible lookalikes of well-known brands (check WHOIS before concluding anything)", ""]
+    out += groups["lookalike"] or ["- (none)"]
+    out += ["", "### Common services seen (usually not attacker infrastructure)", ""] + (groups["common"][:25] or ["- (none)"])
+    out += ["", "### Downloaded files", ""]
+    out += [f"- {u} -> HTTP {st}, {sz} bytes, sha256 {d}" for u, st, sz, d in files] or ["- (none)"]
+    out += ["", "### Redirects and Location headers seen on the wire", ""]
+    out += [f"- {h}" for h in dict.fromkeys(hops)] or ["- (none observed)"]
+    out += ["", "### Redirect targets written in page source or scripts (UNVERIFIED, not followed; query decoded)", ""]
+    out += [f"- {r}" for r in dict.fromkeys(src_redirects)] or ["- (none found)"]
+    out += ["", "### Possible truncated hosts (a script builds the URL from pieces; not confirmed as hosts)", ""]
+    out += [f"- {h}" for h in sorted(fragments)] or ["- (none)"]
+    out += ["", "### Cloudflare Web Analytics tokens (zone-level pivot)", ""]
+    out += [f"- {t}" for t in dict.fromkeys(tokens)] or ["- (none)"]
+    out += ["", "### Cloak check (same URL, different user agents)", ""]
+    out += cloak or ["(not run)"]
+    return "\n".join(out)
+
+
+_COMMON_TLDS = {
+    "com", "net", "org", "info", "biz", "edu", "gov", "mil", "int", "xyz", "top", "club", "site", "online",
+    "shop", "store", "app", "dev", "io", "ai", "cloud", "live", "link", "click", "work", "icu", "vip", "fun",
+    "pro", "tech", "website", "space", "life", "world", "today", "news", "media", "email", "name", "mobi",
+    "asia", "tel", "cyou", "bond", "sbs", "rest", "cfd", "monster", "buzz", "ink", "wiki", "page", "one",
+}
+_COMMON_SUFFIXES = (
+    "jsdelivr.net", "cloudflare.com", "cloudflareinsights.com", "googletagmanager.com", "google-analytics.com",
+    "google.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "t.me", "wa.me", "line.me",
+    "baidu.com", "w3.org", "cdnjs.cloudflare.com", "unpkg.com", "jquery.com", "bootstrapcdn.com",
+    "fontawesome.com", "facebook.com", "twitter.com", "x.com", "youtube.com", "sweetalert2.github.io",
+)
+_BRANDS = ("jsdelivr", "cloudflare", "google", "gstatic", "facebook", "microsoft", "amazon", "paypal", "apple")
+
+
+def _classify_host(h):
+    if any(h == s or h.endswith("." + s) for s in _COMMON_SUFFIXES):
+        return "common"
+    if any(b in h for b in _BRANDS):
+        return "lookalike"
+    return "review"
+
+
+# The GUI mode buttons put "[mode: x]" at the start of the prompt. A mode changes the objective and
+# how findings are written up. It never adds tools, widens scope or allows path guessing.
+_MODE_RE = re.compile(r"\[mode:\s*(ctf|recon|blue|red)\]", re.I)
+_MODE_FRAMING = {
+    "recon": "Write the findings as a neutral indicator table.",
+    "blue": ("Write the findings for a defender: for each indicator give severity, a detection or blocking "
+             "idea (domain or URL patterns, headers, log signatures) and a recommended next step."),
+    "red": ("Write the findings as an adversary-perspective analysis of how the site is built and what it is "
+            "designed to do (stages, redirect logic, targeting, tracking). Analysis of fetched evidence only: "
+            "do not try to exploit, probe or reach anything the site does not itself link to."),
+}
+C2_TOOL_NAMES = {
+    "caldera_list_adversaries", "caldera_list_operations", "caldera_request_operation",
+    "sliver_list_sessions", "sliver_list_jobs", "sliver_list_implants",
+    "sliver_request_listener", "sliver_request_implant",
+}
+
+
+def wants_files(text):
+    return bool(_FILES_OK_RE.search(text or ""))
+
+
+def _active_tools():
+    hidden = set()
+    if WEB_ONLY:
+        hidden |= FILE_TOOLS
+    if RECON:
+        hidden |= C2_TOOL_NAMES | {"report_flag"}
+    else:
+        hidden |= {"report_findings"}
+    return [t for t in TOOLS if t["function"]["name"] not in hidden]
+
 
 TOOLS = [
     {"type": "function", "function": {
@@ -100,6 +273,22 @@ TOOLS = [
             "body": {"type": "string"},
             "offset": {"type": "integer"}},
             "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "http_download",
+        "description": "Download one file from the web target (a script, stylesheet or page) to disk without showing it in full. Returns size, sha256, saved path, and a local scan: URLs and hosts mentioned and where location, hashchange, navigator and similar APIs appear. Use it for JavaScript instead of paging with http_fetch. Only the target host is allowed.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "cloak_check",
+        "description": "Fetch one URL on the target with four different user agents (desktop Chrome, iPhone Safari, curl, Cypress), without following redirects, and compare status and body. Differences mean the site serves different content to different clients (cloaking or bot filtering). Only the target host is allowed.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "sample_page",
+        "description": "Fetch the same target URL n times (default 10, max 20, one per second) as a single client and tally status, body hashes and the redirect target written in the page. Use it once to tell whether the page varies between visits (random assignment) or only between clients. Only the target host is allowed.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "n": {"type": "integer"}}, "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "report_findings",
+        "description": "Recon runs only: call once when done, with a compact table of indicators and the evidence for each. Ends the run.",
+        "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
     {"type": "function", "function": {
         "name": "cypress_inspect",
         "description": "Open the web challenge page in a real browser through Cypress, optionally run actions, and return the rendered page, cookies, localStorage, sessionStorage, console output and network requests. Actions run in order: click {selector}, type {selector, text} (use {enter} to submit), eval {code} (JavaScript run in the page, returns its value), wait {ms}. Use this when the page depends on JavaScript. Only the challenge host is allowed.",
@@ -159,7 +348,7 @@ TOOLS = [
 def _post(model, messages, use_tools=True):
     payload = {"model": model, "messages": messages, "max_tokens": 1000}
     if use_tools:
-        payload["tools"] = TOOLS
+        payload["tools"] = _active_tools()
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{OMNIROUTE_BASE_URL}/chat/completions",
@@ -202,6 +391,47 @@ def find_web_url(text):
     import re
     m = re.search(r"https?://[^\s\"'<>]+", text or "")
     return m.group(0).rstrip(".,;)") if m else None
+
+
+def find_web_urls(text):
+    """Every http(s) URL in the prompt, in order, without duplicates."""
+    found = re.findall(r"https?://[^\s\"'<>]+", text or "")
+    return list(dict.fromkeys(u.rstrip(".,;)") for u in found))
+
+
+_FOLLOW_ON_RE = re.compile(r"\bfollow\w*\s+(the\s+)?redirect|redirect\w*\s+(is|are)\s+in\s+scope|redirected\s+site", re.I)
+_FOLLOW_OFF_RE = re.compile(
+    r"(don'?t|do\s+not|never|no)\s+follow\w*\s+(the\s+)?redirect|stay\s+on\s+(that|this|the)\s+(site|host)|that\s+site\s+only", re.I)
+
+
+_URL_TOOLS = ("http_fetch", "http_download", "cypress_inspect", "cloak_check", "sample_page")
+
+
+def _call_url(call):
+    """The URL argument of a web tool call, for the log line (so a mistyped slug is visible)."""
+    if call["function"]["name"] not in _URL_TOOLS:
+        return ""
+    try:
+        return json.loads(call["function"].get("arguments") or "{}").get("url", "")
+    except ValueError:
+        return ""
+
+
+def _pin_call(call):
+    """If the model's URL is a near-miss of the target path, rewrite the call to the exact target."""
+    if call["function"]["name"] not in _URL_TOOLS:
+        return ""
+    try:
+        args = json.loads(call["function"].get("arguments") or "{}")
+    except ValueError:
+        return ""
+    if not args.get("url"):
+        return ""
+    fixed, note = pin_url(args["url"])
+    if note:
+        args["url"] = fixed
+        call["function"]["arguments"] = json.dumps(args)
+    return note
 
 
 def same_file(a, b):
@@ -247,6 +477,10 @@ def run_call(call):
     name = call["function"]["name"]
     args = json.loads(call["function"].get("arguments") or "{}")
     global _last_file
+    if WEB_ONLY and name in FILE_TOOLS:
+        # Backstop: these tools are not offered in a web run, but a model can still name one.
+        return (f"refused: {name} is disabled in this web run. Work only on the web target with "
+                "http_fetch and cypress_inspect.")
     if name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java") and args.get("name"):
         _last_file = args["name"]
     if TARGET and name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java"):
@@ -272,6 +506,21 @@ def run_call(call):
         return try_steghide(args["name"], args.get("passwords", []))
     if name == "http_fetch":
         return http_fetch(args["url"], args.get("method", "GET"), args.get("headers"), args.get("body"), args.get("offset", 0))
+    if name == "http_download":
+        return http_download(args["url"])
+    if name == "cloak_check":
+        return cloak_check(args["url"])
+    if name == "sample_page":
+        return sample_page(args["url"], args.get("n", 10))
+    if name == "report_findings":
+        global _findings_rejects
+        summary = (args.get("summary") or "").strip()
+        if len(summary) < 200 and _findings_rejects < 2:
+            _findings_rejects += 1
+            return ("REJECTED: the findings are too short or malformed. Write a compact IOC table with at least "
+                    "one evidence line per indicator (hosts, redirect chain, script hashes, server stack), "
+                    "then call report_findings again.")
+        return summary
     if name == "cypress_inspect":
         return cypress_inspect(args["url"], args.get("actions"))
     if name in ("caldera_list_adversaries", "caldera_list_operations", "sliver_list_sessions",
@@ -324,17 +573,43 @@ def trim_result(text):
 
 
 def _solve(challenge_text):
-    global TARGET, CHALLENGE_TEXT
+    global TARGET, CHALLENGE_TEXT, WEB_ONLY, RECON, _findings_rejects
     STEPS.clear()
+    _findings_rejects = 0
     TARGET = pick_target(challenge_text)
     CHALLENGE_TEXT = challenge_text
     web_url = find_web_url(challenge_text)
+    WEB_ONLY = bool(web_url) and not wants_files(challenge_text)
+    mode_match = _MODE_RE.search(challenge_text)
+    mode = mode_match.group(1).lower() if mode_match else None  # set by the GUI mode buttons
+    if mode:
+        print(f"[mode] {mode}")
+    if mode == "ctf":
+        RECON = False
+    elif mode:
+        RECON = WEB_ONLY
+    else:
+        RECON = WEB_ONLY and bool(_RECON_RE.search(challenge_text))
     if web_url:
-        set_scope(web_url)
+        # Flag hunts follow redirects to other hosts (the flag can sit on the redirect target).
+        # Recon runs stay strict unless the prompt says to follow. "don't follow redirects" turns it off.
+        if _FOLLOW_OFF_RE.search(challenge_text):
+            follow = False
+        else:
+            follow = bool(_FOLLOW_ON_RE.search(challenge_text)) or not RECON
+        extras = find_web_urls(challenge_text)[1:]
+        set_scope(web_url, follow_redirects=follow, extra_urls=extras, allow_x_headers=not RECON)
         TARGET = None  # a web challenge has no main file
-        print(f"[web target] {web_url}")
-    system = SYSTEM
-    if web_url:
+        print(f"[web target] {web_url}" + (f" (also in scope: {', '.join(extras)})" if extras else ""))
+        print(f"[scope] redirects to other hosts: {'followed' if follow else 'NOT followed'}")
+        if WEB_ONLY:
+            print("[web only] local challenge files are disabled for this run")
+    if RECON:
+        print("[recon] passive recon mode: no flag hunt, no path guessing, ends with report_findings")
+    system = RECON_SYSTEM.format(url=web_url) if RECON else (WEB_SYSTEM.format(url=web_url) if WEB_ONLY else SYSTEM)
+    if RECON and mode in _MODE_FRAMING:
+        system += " " + _MODE_FRAMING[mode]
+    if web_url and not WEB_ONLY:
         system += (
             f" This is a web challenge at {web_url}. Use http_fetch to read the raw source, scripts, "
             "robots.txt and headers, and cypress_inspect when the page needs JavaScript or clicks. "
@@ -348,9 +623,16 @@ def _solve(challenge_text):
             "or if another file might contain a flag or password for the main target."
         )
         print(f"[target] {TARGET}")
+    user_text = challenge_text
+    if RECON and web_url:
+        # Always compare user agents up front, so the cloaking finding does not depend on the model.
+        pre = cloak_check(web_url)
+        print(f"[cloak] {pre.splitlines()[-1]}")
+        STEPS.append({"step": 0, "tool": "cloak_check", "args": web_url, "result": pre})
+        user_text += "\n\nCloak check already run for you:\n" + pre
     messages = [
         {"role": "system", "content": system},
-        {"role": "user", "content": challenge_text},
+        {"role": "user", "content": user_text},
     ]
     for step in range(1, MAX_STEPS + 1):
         msg = chat(messages)
@@ -363,21 +645,40 @@ def _solve(challenge_text):
                 return flags[0]
             # The model stopped without calling report_flag. Nudge it to keep working
             # instead of ending the run with "no flag found".
-            messages.append({"role": "user", "content": (
-                "You have not called report_flag yet. Keep going with tools. "
-                "For a binary, run objdump -d -M intel on it and read the check function, "
-                "then call report_flag with the password or flag you find.")})
+            if RECON:
+                nudge = ("Keep collecting indicators from the target with http_fetch and http_download "
+                         "(follow only links, scripts and redirects the site itself shows). When the IOC "
+                         "table is filled, call report_findings. Do not guess paths.")
+            elif WEB_ONLY:
+                nudge = (f"You have not called report_flag yet. Keep working on {web_url} only, with http_fetch "
+                         "and cypress_inspect: page source, linked scripts, robots.txt, cookies, storage, "
+                         "API endpoints. Do not use local files. Call report_flag when you find the flag.")
+            else:
+                nudge = ("You have not called report_flag yet. Keep going with tools. "
+                         "For a binary, run objdump -d -M intel on it and read the check function, "
+                         "then call report_flag with the password or flag you find.")
+            messages.append({"role": "user", "content": nudge})
             continue
         for call in calls:
             name = call["function"]["name"]
+            note = _pin_call(call)  # fixes a URL the model typed a few characters off the target
             key = (name, call["function"].get("arguments") or "")
             if key in _seen_calls:
                 result = "Already ran this exact call earlier in the conversation. Use that output."
             else:
                 _seen_calls[key] = True
                 result = run_call(call)
-            print(f"[{step}] {name} -> {str(result)[:200]}")
+            if note:
+                print(f"[pin] {note}")
+                result = note + "\n" + str(result)
+            shown = _call_url(call)
+            print(f"[{step}] {name}{f'({shown})' if shown else ''} -> {str(result)[:200]}")
             STEPS.append({"step": step, "tool": name, "args": call["function"].get("arguments") or "", "result": str(result)})
+            if name == "report_findings":
+                if str(result).startswith("REJECTED"):
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": str(result)})
+                    continue
+                return str(result)
             if name == "report_flag":
                 if str(result).startswith("Double check"):
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": str(result)})
@@ -430,13 +731,20 @@ def write_report(challenge_text, flag):
     out_dir = Path(__file__).parent.parent / "writeups" / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / _report_name(challenge_text)
-    story = _narrative(challenge_text, flag) or "(the model could not write a summary; see the steps below)"
+    if RECON:
+        story = flag or "(the run ended without report_findings; see the steps below)"
+        title = "RECON FINDINGS" if flag else "RECON INCOMPLETE"
+        result_line = "findings are in the section below" if flag else "no findings reported"
+    else:
+        story = _narrative(challenge_text, flag) or "(the model could not write a summary; see the steps below)"
+        title = "SOLVED" if flag else "NOT SOLVED"
+        result_line = flag or "no flag found"
     lines = [
-        f"# Run report: {'SOLVED' if flag else 'NOT SOLVED'}",
+        f"# Run report: {title}",
         "",
         f"- Date: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"- Challenge prompt: {challenge_text}",
-        f"- Result: {flag or 'no flag found'}",
+        f"- Result: {result_line}",
         f"- Tool steps: {len(STEPS)}",
         f"- Model: {LAST_MODEL or 'unknown'}",
         f"- Full log: {LOG_PATH}" if LOG_PATH else "- Full log: (none)",
@@ -445,6 +753,7 @@ def write_report(challenge_text, flag):
         "",
         story,
         "",
+        *(["## Indicators collected by the tool", "", _collect_iocs(), ""] if RECON else []),
         "## Steps",
         "",
     ]

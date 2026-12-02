@@ -10,7 +10,7 @@ Last updated: 2026-11-05. Written so a new Claude Code session can pick up witho
 
 ## Repo layout: The-Grand-Combination-
 
-* `runner/`: CTF solver. `agent.py` (agent loop), `tools.py` (tool wrappers with model-facing formatting), `gui.py` and `run_gui.bat` (GUI), `caldera_client.py` and `caldera_wsl.py` (Caldera helpers, uncommitted), `ADVERSARY_LAB.md` (lab rules, uncommitted), `integration-context.md` (how the model consumes tools).
+* `runner/`: CTF solver. `agent.py` (agent loop), `tools.py` (file tool wrappers), `web_tools.py` (web and recon tools), `gui.py` and `run_gui.bat` (GUI), `caldera_client.py` and `caldera_wsl.py` (Caldera helpers, uncommitted), `ADVERSARY_LAB.md` (lab rules, uncommitted), `integration-context.md` (how the model consumes tools).
 * `challenges/`: raw challenge files. Git ignored. Never commit.
 * `output/`: per-run evidence. Git ignored. Never commit.
 * `writeups/`: one markdown writeup per solved challenge. Commit these.

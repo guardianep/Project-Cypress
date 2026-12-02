@@ -8,12 +8,22 @@ describe('inspect', () => {
   it('visits the page and runs the actions', () => {
     cy.readFile('results/request.json').then((req) => {
       cy.intercept('**', (r) => {
+        // Keep the headers of the first request (the page itself) so they can be replayed with curl.
+        // Chrome adds some headers (sec-fetch-*, client hints) after this point, so the list may be partial.
+        if (!out.docHeaders) out.docHeaders = r.headers
         r.on('response', (res) => {
           out.requests.push(r.method + ' ' + res.statusCode + ' ' + r.url)
         })
       })
 
       cy.visit(req.url, {
+        failOnStatusCode: false, // a 404/403 page is still evidence; the status shows in requests
+        // cy.visit sends no Accept-Language and a bare Accept. Some sites answer that with a decoy 404,
+        // so send what a real browser sends.
+        headers: {
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
         onBeforeLoad(win) {
           ;['log', 'info', 'warn', 'error'].forEach((k) => {
             const orig = win.console[k].bind(win.console)
