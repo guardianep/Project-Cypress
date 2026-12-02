@@ -60,7 +60,11 @@ def ask(question, args, default=False):
         return default
     if not sys.stdin.isatty():
         return False
-    reply = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    try:
+        reply = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    except EOFError:  # no usable stdin (an AI agent's shell, a pipe): treat as "no" instead of crashing
+        print("(no input available, answering no)")
+        return False
     return default if not reply else reply.startswith("y")
 
 
@@ -177,7 +181,10 @@ def setup_env(args):
         new_key = os.environ["OMNIROUTE_API_KEY"].strip()
     elif not args.check and not args.yes and sys.stdin.isatty():
         print("    Paste your OmniRoute endpoint key (input is hidden). Press Enter to skip.")
-        new_key = getpass.getpass("    key: ").strip() or None
+        try:
+            new_key = getpass.getpass("    key: ").strip() or None
+        except (EOFError, KeyboardInterrupt):
+            new_key = None
     if new_key and not args.dry_run:
         line = f"OMNIROUTE_API_KEY={new_key}"
         text = re.sub(r"^OMNIROUTE_API_KEY=.*$", lambda _: line, text, flags=re.M) if m else text.rstrip("\n") + "\n" + line + "\n"
@@ -326,15 +333,30 @@ def setup_omniroute(args):
     wanted = {"OMNIROUTE_SERVER_HOST": "127.0.0.1", "REQUIRE_API_KEY": "true"}
     if cfg.exists():
         have = cfg.read_text(encoding="utf-8", errors="replace")
-        missing = {k: v for k, v in wanted.items() if not re.search(rf"^{k}=", have, re.M)}
-        if not missing:
+        # Like a .env loader: leading spaces are allowed, comments are skipped, the last assignment wins.
+        current = {}
+        for line in have.splitlines():
+            m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+            if m:
+                current[m.group(1)] = m.group(2).strip("\"'")
+        problems = {k: v for k, v in wanted.items() if current.get(k, "").lower() != v.lower()}
+        if not problems:
             record("OK", "OmniRoute lock-down", "listens on 127.0.0.1 and requires an API key")
-        elif args.lock_omniroute or ask("Add the lock-down lines to ~/.omniroute/.env (127.0.0.1 only, API key required)?", args):
+        elif args.lock_omniroute or ask("Fix ~/.omniroute/.env so OmniRoute listens on 127.0.0.1 and requires an API key?", args):
             if not args.dry_run:
-                cfg.write_text(have.rstrip("\n") + "\n" + "".join(f"{k}={v}\n" for k, v in missing.items()), encoding="utf-8")
-            record("OK", "OmniRoute lock-down", "lines added; restart OmniRoute for them to apply")
+                lines = have.splitlines()
+                for key, value in problems.items():
+                    pattern = re.compile(rf"^(\s*){key}\s*=.*$")
+                    hits = [i for i, l in enumerate(lines) if pattern.match(l)]
+                    if hits:  # replace every existing assignment in place, so no stale duplicate can win
+                        for i in hits:
+                            lines[i] = pattern.sub(lambda m: f"{m.group(1)}{key}={value}", lines[i])
+                    else:
+                        lines.append(f"{key}={value}")
+                cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            record("OK", "OmniRoute lock-down", "fixed " + ", ".join(problems) + "; restart OmniRoute for it to apply")
         else:
-            record("TODO", "OmniRoute lock-down", "add to ~/.omniroute/.env: " + ", ".join(f"{k}={v}" for k, v in missing.items()))
+            record("TODO", "OmniRoute lock-down", "set in ~/.omniroute/.env: " + ", ".join(f"{k}={v}" for k, v in problems.items()))
     else:
         record("TODO", "OmniRoute lock-down", "~/.omniroute/.env does not exist yet. Start OmniRoute once (omniroute --no-open), "
                                               "then rerun with --lock-omniroute")
