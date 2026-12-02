@@ -102,6 +102,32 @@ def _hostkey(parts):
     return ((parts.hostname or "").lower(), _port(parts))
 
 
+def reset_scope():
+    """Clear all scope state. Called at the start of every run (agent.py), so leftover state from a
+    hypothetical earlier run in the same process can never widen what a later run may touch."""
+    global _scope, _follow, _best_headers
+    _hosts.clear()
+    _scope, _follow, _best_headers = None, False, None
+
+
+def allowed_hostnames():
+    """Hostnames currently in scope, regardless of port (nmap scans ports; it doesn't know one in advance)."""
+    return {h for h, _ in _hosts}
+
+
+def add_network_host(host, port=None):
+    """Add a bare host (and optional port) to scope for a non-HTTP CTF target, e.g. 'nc host 1337'.
+    Does not touch _scope/http(s) state, so http_fetch etc. are unaffected; used only by nmap_scan/ffuf_scan."""
+    host = (host or "").strip().lower()
+    if not host or len(_hosts) >= MAX_HOSTS:
+        return
+    _hosts.add((host, int(port)) if port else (host, 0))
+
+
+def host_in_scope(host):
+    return (host or "").strip().lower() in allowed_hostnames()
+
+
 def set_scope(url, follow_redirects=False, extra_urls=(), allow_x_headers=True):
     """Lock both web tools to this site (same host and port).
 

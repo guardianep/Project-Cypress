@@ -24,6 +24,8 @@ TOOL_GROUPS = [
     ("gdb_static", "gdb_static: static binary inspection (gdb; never runs the program)", ["gdb_static"]),
     ("stegseek_crack", "stegseek_crack: fast steghide passphrase cracking", ["stegseek_crack"]),
     ("john_crack", "john_crack: password/archive cracking (John the Ripper)", ["john_crack"]),
+    ("nmap_scan", "nmap_scan: port/service scan of the CTF target (CTF mode only)", ["nmap_scan"]),
+    ("ffuf_scan", "ffuf_scan: hidden-path discovery on the CTF target (CTF mode only)", ["ffuf_scan"]),
     ("http_fetch", "http_fetch: read pages, headers and scripts", ["http_fetch"]),
     ("http_download", "http_download: save, hash and scan a script", ["http_download"]),
     ("cypress_inspect", "cypress_inspect: real browser through Cypress", ["cypress_inspect"]),

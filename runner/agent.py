@@ -10,6 +10,7 @@ from tools import (
     crack_zip, decompile_java, extract_plain_zip, extract_steghide, extract_zip, find_flags,
     list_files, read_file, run_tool, try_steghide,
 )
+import web_tools
 from web_tools import (
     cloak_check, cypress_inspect, http_download, http_fetch, pin_url, sample_page, set_scope,
 )
@@ -20,6 +21,8 @@ from analysis_tools import (
 # programs are not installed -- each tool checks for its own program and returns a short message if
 # it is missing, same as every tool in tools.py.
 from linux_tools import disk, gdb_static, john_crack, memory, pcap, r2_run, stegseek_crack
+# Active enumeration (nmap/ffuf). CTF mode only -- never offered in recon/blue/red mode. See net_tools.py.
+from net_tools import ffuf_scan, nmap_scan
 
 # Optional C2 lab tools. Only present if the operator has configured them (see
 # ADVERSARY_LAB.md); the agent gets read-only status calls directly, and can only
@@ -219,6 +222,9 @@ C2_TOOL_NAMES = {
     "sliver_list_sessions", "sliver_list_jobs", "sliver_list_implants",
     "sliver_request_listener", "sliver_request_implant",
 }
+# Active enumeration: fine against a CTF's own target (CTF mode), never against a third-party site
+# being passively investigated (recon/blue/red mode). See net_tools.py for the per-call scope/loopback guard.
+ACTIVE_NET_TOOLS = {"nmap_scan", "ffuf_scan"}
 
 
 # The GUI checkboxes add these tags to the prompt; they take priority over phrases in the text.
@@ -235,7 +241,7 @@ def _active_tools():
     if WEB_ONLY:
         hidden |= FILE_TOOLS
     if RECON:
-        hidden |= C2_TOOL_NAMES | {"report_flag"}
+        hidden |= C2_TOOL_NAMES | ACTIVE_NET_TOOLS | {"report_flag"}
     else:
         hidden |= {"report_findings"}
     return [t for t in TOOLS if t["function"]["name"] not in hidden]
@@ -381,6 +387,20 @@ TOOLS = [
             "is_file": {"type": "boolean"}},
             "required": ["hash_or_file"]}}},
     {"type": "function", "function": {
+        "name": "nmap_scan",
+        "description": "Scan the CTF target's ports with nmap. Only usable against the host named in this challenge's prompt (not any other address). mode: 'quick' (top 100 ports, fast, default), 'full' (all 65535 ports, slower), 'service' (version detection on given ports, or nmap's default set). CTF flag-hunt mode only -- unavailable in recon/blue/red mode.",
+        "parameters": {"type": "object", "properties": {
+            "host": {"type": "string"}, "mode": {"type": "string", "enum": ["quick", "full", "service"]},
+            "ports": {"type": "string", "description": "e.g. '22,80,443' or '1-1000'"}},
+            "required": ["host"]}}},
+    {"type": "function", "function": {
+        "name": "ffuf_scan",
+        "description": "Discover hidden paths on the CTF target with ffuf (directory/content brute force). url should contain FUZZ where the wordlist goes, e.g. 'http://target/FUZZ'; FUZZ is appended for you if omitted. Only usable against the host named in this challenge's prompt. wordlist defaults to a small bundled list; extensions e.g. '.php,.txt,.bak' tries each word with those suffixes too. CTF flag-hunt mode only -- unavailable in recon/blue/red mode.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"}, "wordlist": {"type": "string"}, "extensions": {"type": "string"},
+            "method": {"type": "string", "enum": ["GET", "POST", "HEAD"]}},
+            "required": ["url"]}}},
+    {"type": "function", "function": {
         "name": "http_fetch",
         "description": "Send an HTTP request to the web challenge site (only that host is allowed). Use it to read page source, JS files, robots.txt, API endpoints, response headers and Set-Cookie. url may be a full URL or a path like /login. Long bodies are paged: pass offset to read further.",
         "parameters": {"type": "object", "properties": {
@@ -496,11 +516,16 @@ _doublechecked = set()  # suspicious flags the model has already been asked to r
 _last_file = None  # the file the most recent tool call touched
 
 
+_IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+
+
 def pick_target(challenge_text):
-    """Return the first filename-looking token in the prompt, e.g. ch15.exe or ch2/ch2.bin."""
-    import re
-    m = re.search(r"[\w\-./]+\.[A-Za-z0-9]+", challenge_text)
-    return m.group(0) if m else None
+    """Return the first filename-looking token in the prompt, e.g. ch15.exe or ch2/ch2.bin.
+    Skips bare IPv4 addresses (10.10.10.5), which match the same shape but are network targets, not files."""
+    for m in re.finditer(r"[\w\-./]+\.[A-Za-z0-9]+", challenge_text or ""):
+        if not _IPV4_RE.fullmatch(m.group(0)):
+            return m.group(0)
+    return None
 
 
 def find_web_url(text):
@@ -514,6 +539,18 @@ def find_web_urls(text):
     """Every http(s) URL in the prompt, in order, without duplicates."""
     found = re.findall(r"https?://[^\s\"'<>]+", text or "")
     return list(dict.fromkeys(u.rstrip(".,;)") for u in found))
+
+
+def find_network_target(text):
+    """A bare host:port or 'nc host port' CTF network target with no http(s) scheme, e.g.
+    'nc 10.10.10.5 31337' or '10.10.10.5:1337'. Returns (host, port) or (None, None)."""
+    text = text or ""
+    m = re.search(r"\bnc\s+([A-Za-z0-9][\w.\-]*\.[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})\s+(\d{1,5})\b", text, re.I)
+    if not m:
+        m = re.search(r"\b([A-Za-z0-9][\w\-]*(?:\.[A-Za-z0-9][\w\-]*)+|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})\b", text)
+    if m and 0 < int(m.group(2)) < 65536:
+        return m.group(1).lower(), int(m.group(2))
+    return None, None
 
 
 _FOLLOW_ON_RE = re.compile(r"\bfollow\w*\s+(the\s+)?redirect|redirect\w*\s+(is|are)\s+in\s+scope|redirected\s+site", re.I)
@@ -600,6 +637,10 @@ def run_call(call):
         # Backstop: these tools are not offered in a web run, but a model can still name one.
         return (f"refused: {name} is disabled in this web run. Work only on the web target with "
                 "http_fetch and cypress_inspect.")
+    if RECON and name in ACTIVE_NET_TOOLS:
+        # Backstop: not offered in recon/blue/red mode, but a model can still name one.
+        return (f"refused: {name} is an active technique and this is a passive recon run. "
+                "Use only http_fetch, http_download, cypress_inspect, cloak_check and sample_page.")
     if name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java") and args.get("name"):
         _last_file = args["name"]
     if TARGET and name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java"):
@@ -653,6 +694,10 @@ def run_call(call):
         return stegseek_crack(args["name"], args.get("wordlist"), args.get("mode", "wordlist"))
     if name == "john_crack":
         return john_crack(args["hash_or_file"], args.get("fmt", "auto"), args.get("wordlist"), args.get("is_file", False))
+    if name == "nmap_scan":
+        return nmap_scan(args["host"], args.get("mode", "quick"), args.get("ports"))
+    if name == "ffuf_scan":
+        return ffuf_scan(args["url"], args.get("wordlist"), args.get("extensions"), args.get("method", "GET"))
     if name == "http_fetch":
         return http_fetch(args["url"], args.get("method", "GET"), args.get("headers"), args.get("body"), args.get("offset", 0))
     if name == "http_download":
@@ -748,6 +793,12 @@ def _solve(challenge_text):
         RECON = WEB_ONLY
     else:
         RECON = WEB_ONLY and bool(_RECON_RE.search(challenge_text))
+    web_tools.reset_scope()  # never let host scope leak between runs in the same process
+    reset_notes()
+    net_host, net_port = find_network_target(challenge_text)
+    if net_host and not RECON:
+        web_tools.add_network_host(net_host, net_port)
+        print(f"[net target] {net_host}" + (f":{net_port}" if net_port else ""))
     if web_url:
         # Flag hunts follow redirects to other hosts (the flag can sit on the redirect target).
         # Recon runs stay strict unless the prompt says to follow. "don't follow redirects" turns it off.
