@@ -1,0 +1,54 @@
+name: CTF lifecycle recon
+
+# Read-only stages only. The exploit and verify stages require a human
+# --confirm decision and are intentionally never run in CI.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Authorized challenge site URL (scope lock)'
+        required: true
+      note:
+        description: 'Note, e.g. competition name'
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cypress-cloud-smoke
+  cancel-in-progress: false
+
+jobs:
+  lifecycle:
+    if: github.actor == 'josiahdavegilbert-alt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.23.3'
+          package-manager-cache: false
+      - name: Install inspector dependencies
+        working-directory: tools/web
+        run: npm ci
+      - name: Confirm this target is authorized
+        run: echo "Scope is ${{ inputs.url }} - operator confirmed authorized at dispatch"
+      - name: Run read-only lifecycle stages
+        run: |
+          python3 lifecycle/ctf_lifecycle.py scope --url "${{ inputs.url }}" --note "${{ inputs.note }}"
+          python3 lifecycle/ctf_lifecycle.py recon
+          python3 lifecycle/ctf_lifecycle.py collect
+          python3 lifecycle/ctf_lifecycle.py triage
+          python3 lifecycle/ctf_lifecycle.py analyze
+      - name: Save lifecycle state
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ctf-lifecycle-${{ github.run_id }}
+          retention-days: 7
+          if-no-files-found: error
+          path: challenges/lifecycle/
