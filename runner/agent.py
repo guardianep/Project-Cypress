@@ -32,8 +32,16 @@ except Exception:
     c2_queue = None
 
 # Combo names (or model IDs) to try in order. If one fails, the next one is used.
+try:
+    import settings as app_settings  # user settings from the GUI (runner/settings.json)
+except Exception:
+    app_settings = None
+import web_tools as _web
+
 MODELS = ["free-stack"]  # freAI still routes through the broken Antigravity provider; free-stack confirmed working 2026-12-01
-MAX_STEPS = 20
+_DEFAULT_MODELS = list(MODELS)
+MAX_STEPS = 20  # the Settings window can change it; _solve() reads it at the start of each run
+_DISABLED = set()  # tool names turned off in Settings; set by _solve()
 LAST_MODEL = None  # name of the model that sent the latest reply
 LOG_PATH = None  # set by start_run_log
 STEPS = []  # tool calls of the current run, used for the end-of-run report
@@ -202,12 +210,17 @@ C2_TOOL_NAMES = {
 }
 
 
+# The GUI checkboxes add these tags to the prompt; they take priority over phrases in the text.
+_FILES_TAG_RE = re.compile(r"\[files:\s*on\]", re.I)
+_FOLLOW_TAG_RE = re.compile(r"\[follow:\s*(on|off)\]", re.I)
+
+
 def wants_files(text):
-    return bool(_FILES_OK_RE.search(text or ""))
+    return bool(_FILES_TAG_RE.search(text or "")) or bool(_FILES_OK_RE.search(text or ""))
 
 
 def _active_tools():
-    hidden = set()
+    hidden = set(_DISABLED)
     if WEB_ONLY:
         hidden |= FILE_TOOLS
     if RECON:
@@ -477,6 +490,8 @@ def run_call(call):
     name = call["function"]["name"]
     args = json.loads(call["function"].get("arguments") or "{}")
     global _last_file
+    if name in _DISABLED:
+        return f"refused: {name} is turned off in Settings. Use the tools you were given."
     if WEB_ONLY and name in FILE_TOOLS:
         # Backstop: these tools are not offered in a web run, but a model can still name one.
         return (f"refused: {name} is disabled in this web run. Work only on the web target with "
@@ -573,9 +588,18 @@ def trim_result(text):
 
 
 def _solve(challenge_text):
-    global TARGET, CHALLENGE_TEXT, WEB_ONLY, RECON, _findings_rejects
+    global TARGET, CHALLENGE_TEXT, WEB_ONLY, RECON, _findings_rejects, MAX_STEPS, _DISABLED
+    cfg = app_settings.load() if app_settings else {}
+    MAX_STEPS = int(cfg.get("max_steps", 20))
+    _DISABLED = app_settings.disabled_tool_names(cfg) if app_settings else set()
+    chosen = (cfg.get("model") or "").strip()
+    MODELS[:] = [chosen] + [m for m in _DEFAULT_MODELS if m != chosen] if chosen else list(_DEFAULT_MODELS)
+    _web.MAX_HOSTS = int(cfg.get("max_hosts", 5))
+    if _DISABLED:
+        print(f"[settings] tools turned off: {', '.join(sorted(_DISABLED))}")
     STEPS.clear()
     _findings_rejects = 0
+    print(f"[steps] max {MAX_STEPS}")  # the GUI progress bar reads this
     TARGET = pick_target(challenge_text)
     CHALLENGE_TEXT = challenge_text
     web_url = find_web_url(challenge_text)
@@ -593,7 +617,10 @@ def _solve(challenge_text):
     if web_url:
         # Flag hunts follow redirects to other hosts (the flag can sit on the redirect target).
         # Recon runs stay strict unless the prompt says to follow. "don't follow redirects" turns it off.
-        if _FOLLOW_OFF_RE.search(challenge_text):
+        tag = _FOLLOW_TAG_RE.search(challenge_text)
+        if tag:
+            follow = tag.group(1).lower() == "on"
+        elif _FOLLOW_OFF_RE.search(challenge_text):
             follow = False
         else:
             follow = bool(_FOLLOW_ON_RE.search(challenge_text)) or not RECON
@@ -667,6 +694,8 @@ def _solve(challenge_text):
                 result = "Already ran this exact call earlier in the conversation. Use that output."
             else:
                 _seen_calls[key] = True
+                pre = _call_url(call)
+                print(f"[step {step}] running {name}{f'({pre})' if pre else ''}")  # shown before a slow tool finishes
                 result = run_call(call)
             if note:
                 print(f"[pin] {note}")

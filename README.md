@@ -6,8 +6,28 @@ Designed for CTF enthusiasts and security learners who want an AI teammate that 
 
 ---
 
+## Quick start
+
+```powershell
+git clone https://github.com/guardianep/Project-Cypress.git
+cd Project-Cypress
+python set_up.py --check     # see what is installed and what is missing, changes nothing
+python set_up.py             # guided setup: asks before each step
+```
+
+`set_up.py` creates the folders and `runner/.env`, installs the Cypress browser the web tools use, builds a desktop launcher, and checks Node, WSL/Kali, OmniRoute and the analysis tools. It tells you the exact command for anything it cannot do itself (for example installing WSL, or creating your OmniRoute endpoint key). It never prints your key. Run `python set_up.py --help` for every option.
+
+**Prefer to let an AI agent do it?** Open [`AI_set_up.md`](AI_set_up.md) with your coding agent (Claude Code, Codex, Cursor and similar). It walks the agent through the whole setup, tells it what to do alone and what to ask you first, and keeps your keys out of the chat.
+
+Then start the window with `python runner/gui.py`, the `CTF Agent` shortcut, or `runner\run_gui.bat`. It starts OmniRoute for you.
+
+---
+
 ## Features
 
+- **GUI** — drop challenge files or enter a URL, pick a mode, watch step-by-step progress, and open the run report. Dark theme, a Settings window, and it starts OmniRoute when it opens
+- **Web and recon runs** — give the agent a URL and it works only on that site (`http_fetch`, `http_download`, `cypress_inspect`, `cloak_check`, `sample_page`). Flag hunts follow redirects; recon modes are passive and end with a findings report
+- **Settings** — turn tools on and off, pick the model, set step and host limits, ask for permission before a new host, and more
 - **AI agent loop** — sends challenge context to a local LLM, parses tool calls, executes them, feeds results back, and repeats until `report_flag` is called or the step limit is hit
 - **OmniRoute backend** — routes requests to Claude, Gemini, OpenRouter free models, and others through one local endpoint with automatic fallback between models
 - **Linux tools via WSL** — runs `strings`, `binwalk`, `steghide`, `zsteg`, `objdump`, `jadx`, and more through Kali Linux on WSL without leaving Windows
@@ -20,9 +40,16 @@ Designed for CTF enthusiasts and security learners who want an AI teammate that 
 ## Folder layout
 
 ```
+set_up.py       One-command setup and environment check
+AI_set_up.md    Setup guide to hand to your AI coding agent
+
 runner/         Python agent loop, tool wrappers, OmniRoute config
-  agent.py        Main loop: model routing, tool dispatch, flag reporting
-  tools.py        Tool wrappers: file, strings, binwalk, steghide, jadx, etc.
+  agent.py        Main loop: model routing, tool dispatch, modes, flag and findings reporting
+  tools.py        File tool wrappers: file, strings, binwalk, steghide, objdump, jadx, etc.
+  web_tools.py    Web tools: http_fetch, http_download, cypress_inspect, cloak_check, sample_page
+  gui.py          The window (modes, progress, Settings); run_gui.bat starts it
+  settings.py     Saved user settings (runner/settings.json, git ignored)
+  omniroute_launcher.py  Starts OmniRoute when the window opens
   config.py       Loads .env, sets OmniRoute URL and API key
   OMNIROUTE_SETUP.md  Full OmniRoute install and config guide
   models.md       Tested working models list (update after re-testing)
@@ -31,7 +58,7 @@ challenges/     Raw challenge files — git ignored, never committed
 output/         Full tool output per run — git ignored
 writeups/       One .md writeup per solved challenge — committed
 scripts/        Helper and setup scripts
-tools/          Additional tool wrappers (web, OSINT, stego, pwn, crypto)
+tools/          Additional tools: web/ (Cypress project for cypress_inspect), launcher/ (builds CTF Agent.exe)
 cves/           CVE study notes and reproduction steps
 app/            Electron desktop GUI (early stage)
 website/        Project website files
@@ -50,17 +77,24 @@ website/        Project website files
 | **OmniRoute** | Local LLM gateway — see setup below |
 | **At least one API key** | Anthropic, Google, or an OpenRouter account |
 
-### Kali tools to install inside WSL
+### Analysis tools
+
+`python set_up.py --install-kali-tools` installs these for you. By hand, inside Kali:
 
 ```bash
 sudo apt update
-sudo apt install -y binwalk steghide zsteg foremost pngcheck exiftool
+sudo apt install -y binutils binwalk steghide foremost pngcheck xxd file fcrackzip unzip
 sudo apt install -y jadx    # for .jar and .apk files
+sudo apt install -y ruby ruby-dev build-essential && sudo gem install zsteg
 ```
+
+`exiftool` runs natively on Windows (`winget install --id OliverBetz.ExifTool -e`, or `python set_up.py --install-exiftool`).
 
 ---
 
 ## Setup
+
+The Quick start above does most of this. The manual steps are here for reference or when something needs fixing.
 
 ### 1. Clone the repo
 
@@ -69,11 +103,20 @@ git clone https://github.com/guardianep/Project-Cypress.git
 cd "Project-Cypress"
 ```
 
-### 2. Install Python dependencies
+### 2. Python dependencies
+
+None are required: the runner uses only the Python standard library. For drag and drop in the GUI:
 
 ```powershell
-cd runner
-pip install openai python-dotenv
+pip install tkinterdnd2
+```
+
+For the web tools, install the Cypress browser once:
+
+```powershell
+cd tools\web
+npm install
+npx cypress install
 ```
 
 ### 3. Install and configure OmniRoute
@@ -125,10 +168,12 @@ OMNIROUTE_API_KEY=YOUR_ENDPOINT_KEY
 
 ### 5. Set the model
 
-Open `runner/agent.py` and find the `MODEL` line near the top. Set it to your combo name or any model ID from your OmniRoute dashboard:
+Open the GUI, click **Settings**, and type your combo name (or any model ID from your OmniRoute dashboard) into **Model or combo**; **Refresh list** loads the names from OmniRoute. Your choice is tried first and the built-in list in `runner/agent.py` (`MODELS`) is the fallback.
+
+Without the GUI, edit the `MODELS` list near the top of `runner/agent.py`:
 
 ```python
-MODEL = "high-availability"   # replace with your combo name
+MODELS = ["your-combo-name"]
 ```
 
 ### 6. Test the connection
@@ -156,7 +201,19 @@ Good places to get free practice challenges:
 
 Only use files you have the right to use, follow each platform's rules, and never commit the files, your flags or your passwords. Solved challenges get a writeup in `writeups/` instead.
 
-## Running the agent
+## Using the window
+
+Start it with `python runner/gui.py`, the `CTF Agent` desktop shortcut, or `runner\run_gui.bat`.
+
+- **Target:** drop files onto the window (they are copied into `challenges/`), or type a URL and click **Use URL**.
+- **Mode:** `CTF flag hunt` looks for a flag. `Passive recon`, `Blue team` and `Red team (analysis)` collect indicators from a site and end with a findings report; they only read what the site serves, never guess paths or submit forms. Modes change the objective and the wording, not the tools or the scope.
+- **Options:** *Follow redirects to other hosts* (on by default for flag hunts) and *Also allow local challenge files* (web runs normally hide the file tools).
+- **Run / Stop**, a progress bar with the current step, and an output log. **Last report** opens the report for the last run; reports are saved in `writeups/runs/`.
+- **Settings:** start and stop OmniRoute with the window, which tools the agent may use, model, step and host limits, a permission question before a web run on a new host, and more. Saved in `runner/settings.json` (git ignored).
+
+Only point the web tools at sites you own or have permission to test. `cypress_inspect` runs a page's JavaScript on your machine; for a site you do not trust, run it inside a virtual machine.
+
+## Running the agent from the command line
 
 Place your challenge file in the `challenges/` folder (git-ignored), then run from `runner/`:
 
@@ -168,7 +225,7 @@ The first filename-looking token in the prompt is the main target. The agent wil
 
 1. Print `[target] ch15.exe`
 2. Start calling tools and feeding results back to the model
-3. Stop when the model calls `report_flag` or when `MAX_STEPS` (20) is hit
+3. Stop when the model calls `report_flag` or when the step limit (20 by default, changeable in Settings) is hit
 4. Save the full tool output to `output/`
 
 If the run ends without a flag, check the log above `RESULT: no flag found` — the tool outputs are there.
@@ -192,6 +249,8 @@ python agent.py "The challenge is app.apk. Decompile and find the flag."
 
 The model can call these tools during a run:
 
+**File tools** (work inside `challenges/`):
+
 | Tool | What it does |
 |---|---|
 | `list_files` | List files in `challenges/` |
@@ -201,11 +260,23 @@ The model can call these tools during a run:
 | `decompile_java` | Run `jadx` on a .jar or .apk |
 | `extract_zip` | Extract a zip with a known password |
 | `extract_plain_zip` | Extract a zip with no password |
-| `try_steghide` | Extract steghide payload with a password |
-| `find_flags` | Search file content for `flag{...}` patterns |
+| `try_steghide` / `extract_steghide` | Try passphrases, or extract with a known one |
 | `report_flag` | Submit the found flag and end the run |
 
-Allowed `run_tool` commands: `file`, `strings`, `exiftool`, `binwalk`, `steghide`, `zsteg`, `foremost`, `pngcheck`, `xxd`, `objdump`
+Allowed `run_tool` commands: `file`, `strings`, `exiftool`, `binwalk`, `steghide` (info only), `zsteg`, `foremost`, `pngcheck`, `xxd`, `objdump`, `readelf` (objdump and readelf accept a fixed set of flags).
+
+**Web tools** (used when the prompt has a URL; locked to that site):
+
+| Tool | What it does |
+|---|---|
+| `http_fetch` | Fetch a page, with headers, redirects and the scripts and links the page uses |
+| `http_download` | Save a script to `output/web/`, hash it, and scan it locally for hosts and redirect code |
+| `cypress_inspect` | Open the page in a real browser through Cypress: rendered HTML, cookies, storage, console, requests |
+| `cloak_check` | Fetch the same URL with several user agents and header sets and compare the answers |
+| `sample_page` | Fetch the same URL several times to see what changes between visits |
+| `report_findings` | Recon modes only: submit the findings and end the run |
+
+Any tool can be switched off in **Settings**. The Caldera/Sliver lab tools are described in `runner/ADVERSARY_LAB.md`.
 
 ---
 
@@ -226,6 +297,8 @@ Include the challenge description, tools used, key observations, and the flag. D
 - **Never commit** `challenges/` or `output/` — both are git-ignored
 - **Never commit** flags or passwords in `CLAUDE.md`, `README`, or code
 - **Never commit** `runner/.env` — it holds your OmniRoute key
+- **Never commit** `runner/settings.json` or `CTF Agent.exe` — both are git-ignored
+- **Only test sites you own or have permission to test.** Recon modes are passive by design (no path guessing, no forms, no logins) and the web tools stay on the target host
 - Commit only when intentional — the agent loop runs frequently and intermediate states aren't worth versioning
 
 ---
@@ -242,7 +315,8 @@ Include the challenge description, tools used, key observations, and the flag. D
 
 ## Roadmap
 
-- [ ] Per-run log file in `output/` (full tool output with timestamp)
+- [x] Per-run log file in `output/` (full tool output with timestamp)
+- [x] Desktop launcher, Settings window and one-command setup (`set_up.py`)
 - [ ] Ghidra headless integration for deeper reverse engineering
 - [ ] Electron GUI (`app/`) for visual run management
 - [ ] Challenge import from Root-Me and CTFd automatically
@@ -264,3 +338,5 @@ If you find the agent getting stuck on a challenge type, open an issue describin
 - Your challenge files stay local — they are never sent to a cloud storage service
 - Some OmniRoute routes may be backed by subscription logins rather than API keys — check the billing type before using them for sensitive work
 - Keep `.env` out of git — the `.gitignore` already covers `runner/.env`
+- `set_up.py` never prints your OmniRoute key; it only writes it to `runner/.env`
+- `cypress_inspect` runs a page's JavaScript on your computer and the browser fetches whatever the page references, outside the host lock. Use a virtual machine for sites you do not trust

@@ -19,3 +19,8 @@ tools/web/results/
 .qwen/
 
 runner/c2_requests.json
+
+# Built launcher (rebuild with tools/launcher/build.ps1)
+/CTF Agent.exe
+# Personal GUI settings
+runner/settings.json

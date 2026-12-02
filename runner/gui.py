@@ -10,12 +10,15 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
+import urllib.parse
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -37,6 +40,14 @@ try:
     import c2_queue
 except Exception:
     c2_queue = None
+try:
+    import omniroute_launcher
+except Exception:
+    omniroute_launcher = None
+try:
+    import settings as app_settings
+except Exception:
+    app_settings = None
 
 HERE = Path(__file__).resolve().parent
 OUTPUT = HERE.parent / "output"
@@ -44,11 +55,35 @@ CHALLENGES = HERE.parent / "challenges"
 REPORTS = HERE.parent / "writeups" / "runs"
 PROMPT_TEMPLATE = "The challenge is {name}. Find the flag. Use the tools and report it when found."
 DEFAULT_PROMPT = PROMPT_TEMPLATE.format(name="ch15.exe")
-WEB_PROMPT_TEMPLATE = "The challenge is a web challenge at {url}. Find the flag. Use http_fetch and cypress_inspect on that site and report it when found."
+# One prompt per mode, so the text never says "find the flag" in a recon mode.
+WEB_PROMPTS = {
+    "ctf": "The challenge is a web challenge at {url}. Find the flag. Use http_fetch and cypress_inspect on that site and report it when found.",
+    "recon": "Passive recon of {url}. Collect indicators (hosts, redirects, scripts, server stack) and report them.",
+    "blue": "Blue team analysis of {url}. Collect indicators and write the findings for a defender.",
+    "red": "Analyse how {url} is built and what it is designed to do, from fetched evidence only.",
+}
 
 
 MODES = [("CTF flag hunt", "ctf"), ("Passive recon", "recon"), ("Blue team", "blue"), ("Red team (analysis)", "red")]
-MODE_TAG = re.compile(r"^\[mode:\s*\w+\]\s*")
+# Leading tags the GUI puts on the prompt: [mode: x], [follow: on|off], [files: on]. agent.py reads them.
+TAGS_RE = re.compile(r"^(\[(?:mode|follow|files):\s*\w+\]\s*)+")
+
+
+def default_follow(mode):
+    """Flag hunts follow redirects to other hosts by default; recon modes do not (matches agent.py)."""
+    return mode == "ctf"
+
+
+def kill_tree(proc):
+    """Stop a process and everything it started (WSL, npx, Electron), not just the Python parent."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        proc.terminate()
 
 
 # Soft dark palette: low glare, one accent colour.
@@ -114,9 +149,30 @@ class AgentGUI(BaseTk):
             ("*LabelFrame.Foreground", MUTED), ("*LabelFrame.relief", "groove"),
         ):
             self.option_add(pattern, value)
+        self.cfg = app_settings.load() if app_settings else {}  # user settings (Settings window)
+        self.last_report = None  # path from the agent's "[report] ..." line
         self.queue = queue.Queue()
         self.proc = None
+        self.stopped = False  # True when the user pressed Stop for the current run
         self.files = []  # names inside the challenges folder, in the order they were added
+        self.prompt_kind = "file"  # "file", "url" or "custom" (typed by hand); decides if a mode change rewrites it
+        self.last_url = ""
+        self._setting = False  # True while the program (not the user) is writing the prompt
+        self.max_steps = 20
+        self.run_started = None
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("Agent.Horizontal.TProgressbar", troughcolor=FIELD, background=ACCENT,
+                        bordercolor=BORDER, lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+        style.configure("TCombobox", fieldbackground=FIELD, background=PANEL, foreground=TEXT, arrowcolor=TEXT,
+                        bordercolor=BORDER, lightcolor=PANEL, darkcolor=PANEL, padding=4)
+        style.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", TEXT)],
+                  selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", TEXT)])
+        for pattern, value in (("*TCombobox*Listbox.background", FIELD), ("*TCombobox*Listbox.foreground", TEXT),
+                               ("*TCombobox*Listbox.selectBackground", ACCENT_DIM),
+                               ("*TCombobox*Listbox.selectForeground", TEXT)):
+            self.option_add(pattern, value)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         outer = tk.Frame(self, bg=BG, padx=18, pady=14)
         outer.pack(fill="both", expand=True)
@@ -124,8 +180,11 @@ class AgentGUI(BaseTk):
         header = tk.Frame(outer, bg=BG)
         header.pack(fill="x")
         tk.Label(header, text="CTF Agent", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 16)).pack(side="left")
+        make_button(header, "Settings", self.open_settings).pack(side="right", padx=(14, 0))
         self.status = tk.Label(header, text="Ready", bg=BG, fg=MUTED, anchor="e")
         self.status.pack(side="right")
+        self.omni_label = tk.Label(header, text="OmniRoute: checking...", bg=BG, fg=MUTED, anchor="e")
+        self.omni_label.pack(side="right", padx=(0, 18))
 
         # Target: files or a URL
         make_section(outer, "Target")
@@ -165,24 +224,46 @@ class AgentGUI(BaseTk):
         make_section(outer, "Mode")
         modes = tk.Frame(outer, bg=BG)
         modes.pack(fill="x")
-        self.mode = tk.StringVar(value="ctf")
+        self.mode = tk.StringVar(value=self.cfg.get("default_mode", "ctf"))
         for label, key in MODES:
             tk.Radiobutton(modes, text=label, value=key, variable=self.mode, indicatoron=False,
                            bg=PANEL, fg=TEXT, selectcolor=ACCENT_DIM, activebackground=BORDER,
                            activeforeground=TEXT, relief="flat", bd=0, padx=14, pady=6, cursor="hand2",
-                           font=UI_FONT, command=self.apply_mode).pack(side="left", padx=(0, 4))
+                           font=UI_FONT, command=self.on_mode).pack(side="left", padx=(0, 4))
+
+        # Options that were hidden prompt phrases. They add [follow: ...] / [files: on] tags.
+        opts = tk.Frame(outer, bg=BG)
+        opts.pack(fill="x", pady=(8, 0))
+        self.follow = tk.BooleanVar(value=default_follow(self.mode.get()))
+        self.files_ok = tk.BooleanVar(value=False)
+        for text, var in (("Follow redirects to other hosts", self.follow),
+                          ("Also allow local challenge files", self.files_ok)):
+            tk.Checkbutton(opts, text=text, variable=var, bg=BG, fg=TEXT, selectcolor=FIELD,
+                           activebackground=BG, activeforeground=TEXT, command=self.refresh_prompt,
+                           font=UI_FONT).pack(side="left", padx=(0, 16))
 
         # Prompt and run controls
         make_section(outer, "Prompt")
         top = tk.Frame(outer, bg=BG)
         top.pack(fill="x")
-        self.prompt = tk.Entry(top, font=UI_FONT)
-        self.prompt.insert(0, DEFAULT_PROMPT)
+        self.prompt_var = tk.StringVar(value=DEFAULT_PROMPT)
+        self.prompt = tk.Entry(top, font=UI_FONT, textvariable=self.prompt_var)
+        self.prompt_var.trace_add("write", self._prompt_edited)
         self.prompt.pack(side="left", fill="x", expand=True, ipady=6)
         self.run_btn = make_button(top, "Run", self.run, primary=True, width=8)
         self.run_btn.pack(side="left", padx=(10, 0))
         self.stop_btn = make_button(top, "Stop", self.stop, width=6, state="disabled")
         self.stop_btn.pack(side="left", padx=(6, 0))
+
+        # Progress: step count, what is running now, elapsed time
+        prog = tk.Frame(outer, bg=BG)
+        prog.pack(fill="x", pady=(10, 0))
+        self.progress_label = tk.Label(prog, text="Idle", bg=BG, fg=MUTED, anchor="w")
+        self.progress_label.pack(side="left")
+        self.elapsed_label = tk.Label(prog, text="", bg=BG, fg=MUTED, anchor="e")
+        self.elapsed_label.pack(side="right")
+        self.bar = ttk.Progressbar(outer, style="Agent.Horizontal.TProgressbar", maximum=self.max_steps, value=0)
+        self.bar.pack(fill="x", pady=(4, 0))
 
         # Output
         make_section(outer, "Output")
@@ -201,22 +282,29 @@ class AgentGUI(BaseTk):
         for text, cmd in (("Clear", lambda: self.log.delete("1.0", "end")),
                           ("Output folder", self.open_output),
                           ("Challenges folder", self.open_challenges),
+                          ("Last report", self.open_last_report),
                           ("Reports", self.open_reports),
                           ("C2 Lab Tools...", self.open_c2_tools)):
             make_button(bottom, text, cmd).pack(side="left", padx=(0, 6))
 
+        self.refresh_prompt()  # puts the default mode's tag on the starting prompt
+        self.apply_font()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self.pump)
+        self.after(400, self.startup_omniroute)
 
     def add_log(self, line):
         """Append one line of agent output, coloured by what it is."""
         low = line.lower()
-        if line.startswith(("[mode]", "[scope]", "[web", "[recon]", "[report]", "[log]", "[target]")):
+        if line.startswith("[report] ") and "could not" not in line:
+            self.last_report = line[len("[report] "):].strip()
+        if line.startswith(("[mode]", "[settings]", "[scope]", "[web", "[recon]", "[report]", "[log]", "[target]")):
             tag = "info"
         elif line.startswith("RESULT:") and "no flag found" not in line:
             tag = "good"
         elif "refused" in low or "failed" in low or "error" in low or "no flag found" in low:
             tag = "bad"
-        elif line.startswith("[") and "->" in line:
+        elif line.startswith(("[step ", "[steps]", "[pin]")) or (line.startswith("[") and "->" in line):
             tag = "dim"
         else:
             tag = ""
@@ -261,20 +349,45 @@ class AgentGUI(BaseTk):
             self.select_target(added[0])
             self.status.config(text=f"Added {len(added)} item(s) to challenges/")
 
-    def set_prompt(self, text):
-        """Replace the prompt, keeping the current mode tag (ctf is the default and needs no tag)."""
-        text = MODE_TAG.sub("", text)
-        tag = f"[mode: {self.mode.get()}] " if self.mode.get() != "ctf" else ""
-        self.prompt.delete(0, "end")
-        self.prompt.insert(0, tag + text)
+    def build_tags(self):
+        """Tags for the current mode and options. Defaults add nothing, so a plain flag hunt has no tags."""
+        mode = self.mode.get()
+        tags = [] if mode == "ctf" else [f"[mode: {mode}]"]
+        if self.follow.get() != default_follow(mode):
+            tags.append(f"[follow: {'on' if self.follow.get() else 'off'}]")
+        if self.files_ok.get():
+            tags.append("[files: on]")
+        return " ".join(tags) + (" " if tags else "")
 
-    def apply_mode(self):
-        self.set_prompt(self.prompt.get())
+    def set_prompt(self, text):
+        """Replace the prompt text, keeping the current tags."""
+        text = TAGS_RE.sub("", text)
+        self._setting = True
+        try:
+            self.prompt_var.set(self.build_tags() + text)
+        finally:
+            self._setting = False
+
+    def _prompt_edited(self, *_):
+        if not self._setting:
+            self.prompt_kind = "custom"  # typed by hand: a mode change must not overwrite the text
+
+    def refresh_prompt(self):
+        """Rebuild the prompt after a mode or option change. Generated prompts are regenerated for the new mode."""
+        if self.prompt_kind == "url" and self.last_url:
+            self.set_prompt(WEB_PROMPTS[self.mode.get()].format(url=self.last_url))
+        else:
+            self.set_prompt(self.prompt_var.get())
+
+    def on_mode(self):
+        self.follow.set(default_follow(self.mode.get()))  # each mode starts from its own default
+        self.refresh_prompt()
         self.status.config(text=f"Mode: {self.mode.get()}")
 
     def select_target(self, name):
         idx = self.files.index(name)
         self.listbox.selection_set(idx)
+        self.prompt_kind = "file"
         self.set_prompt(PROMPT_TEMPLATE.format(name=name))
 
     def on_select(self, _event):
@@ -288,8 +401,10 @@ class AgentGUI(BaseTk):
             return
         if "://" not in url:
             url = "http://" + url
-        self.set_prompt(WEB_PROMPT_TEMPLATE.format(url=url))
-        self.status.config(text="Web challenge prompt set")
+        self.last_url = url
+        self.prompt_kind = "url"
+        self.set_prompt(WEB_PROMPTS[self.mode.get()].format(url=url))
+        self.status.config(text=f"Web prompt set ({self.mode.get()})")
 
     def clear_files(self):
         """Clears the list only. Files stay in the challenges folder."""
@@ -297,20 +412,163 @@ class AgentGUI(BaseTk):
         self.listbox.delete(0, "end")
 
     # ---- running the agent ----
+    def set_omni(self, text, ok=None):
+        """Header indicator for OmniRoute: green when it answers, red when it does not, grey while working."""
+        self.omni_label.config(text=f"OmniRoute: {text}", fg=GOOD if ok else (BAD if ok is False else MUTED))
+
+    def startup_omniroute(self):
+        """At start-up: start OmniRoute if the setting is on, otherwise only show whether it is running."""
+        if self.cfg.get("start_omniroute", True):
+            self.check_omniroute()
+            return
+        if omniroute_launcher is None:
+            self.set_omni("launcher missing", False)
+            return
+
+        def work():
+            up = omniroute_launcher.is_up()
+            self.after(0, lambda: self.set_omni("running" if up else "off (auto-start is off)", True if up else None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def apply_font(self):
+        self.log.config(font=("Consolas", int(self.cfg.get("log_font_size", 10))))
+
+    def open_settings(self):
+        if app_settings is None:
+            messagebox.showerror("Settings", "settings.py could not be imported.", parent=self)
+            return
+        SettingsWindow(self)
+
+    def apply_settings(self, new):
+        self.cfg = new
+        self.apply_font()
+        self.status.config(text="Settings saved. Tool and agent settings apply to the next run.")
+
+    def confirm_host(self, prompt):
+        """Before a web run: ask once per new host whether the user owns it or has permission."""
+        if not self.cfg.get("confirm_new_hosts", True):
+            return True
+        trusted = set(self.cfg.get("trusted_hosts", []))
+        for url in dict.fromkeys(re.findall(r"https?://[^\s\"'<>]+", prompt)):
+            host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            if not host or host in ("localhost", "127.0.0.1", "::1") or host in trusted:
+                continue
+            if not messagebox.askyesno(
+                    "Permission check",
+                    f"This run will send requests to:\n\n{host}\n\nDo you own it, or have permission to test it?",
+                    parent=self):
+                return False
+            if app_settings and messagebox.askyesno(
+                    "Permission check", f"Remember {host} as trusted?\n(You can edit the list in Settings.)",
+                    parent=self):
+                trusted.add(host)
+                self.cfg = app_settings.save({**self.cfg, "trusted_hosts": sorted(trusted)})
+        return True
+
+    def open_last_report(self):
+        if self.last_report and Path(self.last_report).exists():
+            os.startfile(self.last_report) if os.name == "nt" else subprocess.Popen(["xdg-open", self.last_report])
+        else:
+            self.open_reports()  # no report from this window yet: open the folder
+
+    def check_omniroute(self, then=None):
+        """Make sure OmniRoute is running (start it if not) without freezing the window."""
+        if omniroute_launcher is None:
+            self.set_omni("launcher missing", False)
+            if then:
+                then(False)
+            return
+        self.set_omni("checking...")
+
+        def work():
+            ok, msg = omniroute_launcher.ensure_running(
+                report=lambda m: self.after(0, lambda: self.set_omni("starting...")))
+            self.after(0, lambda: self._omni_done(ok, msg, then))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _omni_done(self, ok, msg, then):
+        self.set_omni("running" if ok else "not running", ok)
+        if not ok:
+            self.add_log(f"[omniroute] {msg}\n")
+        if then:
+            then(ok)
+
     def run(self):
         prompt = self.prompt.get().strip()
         if not prompt or self.proc:
             return
-        self.log.delete("1.0", "end")
+        if not self.confirm_host(prompt):
+            self.status.config(text="Run cancelled")
+            return
+        if (omniroute_launcher is None or omniroute_launcher.is_up()
+                or not self.cfg.get("start_omniroute", True)):
+            self._start_run(prompt)
+            return
+        # OmniRoute is down: start it first, then run.
+        self.run_btn.config(state="disabled")
+        self.status.config(text="Starting OmniRoute...")
+
+        def after_check(ok):
+            self.run_btn.config(state="normal")
+            if ok:
+                self._start_run(prompt)
+            else:
+                self.status.config(text="OmniRoute not running")
+                if messagebox.askyesno("OmniRoute", "OmniRoute could not be started. Run anyway?", parent=self):
+                    self._start_run(prompt)
+
+        self.check_omniroute(then=after_check)
+
+    def _start_run(self, prompt):
+        if self.cfg.get("clear_log_on_run", True):
+            self.log.delete("1.0", "end")
+        else:
+            self.log.insert("end", "\n" + "-" * 60 + "\n")
+        self.last_report = None
         self.run_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
         self.status.config(text="Running...")
+        self.stopped = False
+        self.max_steps = 20
+        self.bar.config(maximum=self.max_steps, value=0)
+        self.progress_label.config(text="Starting...")
+        self.run_started = time.time()
         cmd = [sys.executable, "-u", str(HERE / "agent.py"), prompt]
         self.proc = subprocess.Popen(
             cmd, cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
+            start_new_session=(os.name != "nt"),  # lets Stop kill the whole process group on Linux/macOS
         )
         threading.Thread(target=self.reader, daemon=True).start()
+        self.tick()
+
+    def tick(self):
+        """Update the elapsed-time label once a second while a run is going."""
+        if self.proc and self.run_started:
+            secs = int(time.time() - self.run_started)
+            self.elapsed_label.config(text=f"{secs // 60}:{secs % 60:02d}")
+            self.after(1000, self.tick)
+
+    def update_progress(self, line):
+        """Read the agent's own step lines: '[steps] max N', '[step N] running tool(...)', '[N] tool -> ...'."""
+        m = re.match(r"\[steps\] max (\d+)", line)
+        if m:
+            self.max_steps = int(m.group(1))
+            self.bar.config(maximum=self.max_steps)
+            return
+        m = re.match(r"\[step (\d+)\] running (.+)", line)
+        if m:
+            step = int(m.group(1))
+            self.bar.config(value=step - 1)
+            self.progress_label.config(text=f"Step {step}/{self.max_steps}  running {m.group(2).strip()[:90]}")
+            return
+        m = re.match(r"\[(\d+)\] (\w+)", line)
+        if m:
+            step = int(m.group(1))
+            self.bar.config(value=step)
+            self.progress_label.config(text=f"Step {step}/{self.max_steps}  finished {m.group(2)}")
 
     def reader(self):
         for line in self.proc.stdout:
@@ -326,9 +584,19 @@ class AgentGUI(BaseTk):
                     self.proc = None
                     self.run_btn.config(state="normal")
                     self.stop_btn.config(state="disabled")
-                    self.status.config(text=f"Finished (exit {code})")
+                    if self.stopped:
+                        self.status.config(text="Stopped")
+                        self.progress_label.config(text="Stopped")
+                    else:
+                        self.status.config(text=f"Finished (exit {code})")
+                        self.progress_label.config(text="Done" if code == 0 else f"Ended with exit {code}")
+                        if code == 0:
+                            self.bar.config(value=self.max_steps)
+                        if self.cfg.get("open_report_when_done") and self.last_report:
+                            self.open_last_report()
                 else:
                     self.add_log(item)
+                    self.update_progress(item)
                     self.log.see("end")
         except queue.Empty:
             pass
@@ -336,8 +604,16 @@ class AgentGUI(BaseTk):
 
     def stop(self):
         if self.proc:
-            self.proc.terminate()
-            self.status.config(text="Stopped")
+            self.stopped = True
+            self.status.config(text="Stopping...")
+            kill_tree(self.proc)  # also ends WSL, npx and Electron children, not just agent.py
+
+    def on_close(self):
+        if self.proc:
+            kill_tree(self.proc)
+        if self.cfg.get("stop_omniroute_on_close") and omniroute_launcher is not None:
+            omniroute_launcher.stop_started()  # only stops a copy this window started
+        self.destroy()
 
     def _open(self, folder):
         folder.mkdir(exist_ok=True)
@@ -352,6 +628,166 @@ class AgentGUI(BaseTk):
     def open_reports(self):
         REPORTS.mkdir(parents=True, exist_ok=True)
         self._open(REPORTS)
+
+
+class SettingsWindow(tk.Toplevel):
+    """Settings dialog. Saved to runner/settings.json by settings.py; the agent reads that file at each run."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Settings")
+        self.configure(bg=BG)
+        self.geometry("580x700")
+        self.minsize(480, 420)
+        self.transient(parent)
+        self.vars = {}
+        self.tool_vars = {}
+
+        # Buttons first, so they stay visible below the scrolling area.
+        buttons = tk.Frame(self, bg=BG, padx=18, pady=10)
+        buttons.pack(side="bottom", fill="x")
+        make_button(buttons, "Reset to defaults", self.reset).pack(side="left")
+        make_button(buttons, "Save", self.save, primary=True).pack(side="right")
+        make_button(buttons, "Cancel", self.destroy).pack(side="right", padx=(0, 8))
+
+        canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        scroll = tk.Scrollbar(self, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=BG, padx=18, pady=6)
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(window, width=e.width))
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        self.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>") if e.widget is self else None)
+
+        def section(title):
+            return make_section(body, title)
+
+        def check(key, text):
+            var = tk.BooleanVar()
+            self.vars[key] = var
+            tk.Checkbutton(body, text=text, variable=var, bg=BG, fg=TEXT, selectcolor=FIELD,
+                           activebackground=BG, activeforeground=TEXT, anchor="w", font=UI_FONT).pack(fill="x")
+
+        def spin(key, text, low, high):
+            row = tk.Frame(body, bg=BG)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=text, bg=BG, fg=TEXT).pack(side="left")
+            var = tk.StringVar()
+            self.vars[key] = var
+            tk.Spinbox(row, from_=low, to=high, width=5, textvariable=var, bg=FIELD, fg=TEXT,
+                       buttonbackground=PANEL, insertbackground=TEXT, relief="flat").pack(side="right")
+
+        section("Start-up")
+        check("start_omniroute", "Start OmniRoute when the window opens")
+        check("stop_omniroute_on_close", "Stop OmniRoute when the window closes (only if this window started it)")
+        row = tk.Frame(body, bg=BG)
+        row.pack(fill="x", pady=(4, 0))
+        tk.Label(row, text="Starting mode", bg=BG, fg=TEXT).pack(side="left")
+        self.mode_box = ttk.Combobox(row, state="readonly", width=22, values=[label for label, _ in MODES])
+        self.mode_box.pack(side="right")
+
+        section("Runs")
+        check("clear_log_on_run", "Clear the output before each run")
+        check("open_report_when_done", "Open the report when a run finishes")
+        spin("log_font_size", "Output font size", 7, 20)
+
+        section("Tools the agent may use (applies to the next run)")
+        for key, label, _ in app_settings.TOOL_GROUPS:
+            var = tk.BooleanVar()
+            self.tool_vars[key] = var
+            tk.Checkbutton(body, text=label, variable=var, bg=BG, fg=TEXT, selectcolor=FIELD,
+                           activebackground=BG, activeforeground=TEXT, anchor="w", font=UI_FONT).pack(fill="x")
+
+        section("Agent")
+        row = tk.Frame(body, bg=BG)
+        row.pack(fill="x", pady=2)
+        tk.Label(row, text="Model or combo", bg=BG, fg=TEXT).pack(side="left")
+        make_button(row, "Refresh list", self.refresh_models).pack(side="right")
+        self.model_box = ttk.Combobox(row, width=24)
+        self.model_box.pack(side="right", padx=(0, 8))
+        tk.Label(body, text="Empty = the built-in list in agent.py. Your choice is tried first, the built-in list is the fallback.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w", wraplength=500, justify="left").pack(fill="x")
+        spin("max_steps", "Maximum steps per run", 3, 100)
+        spin("max_hosts", "Maximum hosts a web run may reach (redirects included)", 1, 20)
+
+        section("Safety")
+        check("confirm_new_hosts", "Ask 'do you own it or have permission?' before a web run on a new host")
+        tk.Label(body, text="Trusted hosts (no question asked):", bg=BG, fg=TEXT, anchor="w").pack(fill="x", pady=(6, 2))
+        self.hosts = tk.Listbox(body, height=4, exportselection=False, font=MONO_FONT, activestyle="none")
+        self.hosts.pack(fill="x")
+        row = tk.Frame(body, bg=BG)
+        row.pack(fill="x", pady=(4, 8))
+        self.new_host = tk.Entry(row, font=UI_FONT)
+        self.new_host.pack(side="left", fill="x", expand=True, ipady=4)
+        make_button(row, "Add", self.add_host).pack(side="left", padx=(6, 0))
+        make_button(row, "Remove selected", self.remove_host).pack(side="left", padx=(6, 0))
+
+        self.populate(parent.cfg)
+
+    # ---- values in and out ----
+    def populate(self, values):
+        for key, var in self.vars.items():
+            if isinstance(var, tk.BooleanVar):
+                var.set(bool(values.get(key, False)))
+            else:
+                var.set(str(values.get(key, "")))
+        off = set(values.get("disabled_tools", []))
+        for key, var in self.tool_vars.items():
+            var.set(key not in off)  # checked = the tool is on
+        self.mode_box.set(next((l for l, k in MODES if k == values.get("default_mode", "ctf")), MODES[0][0]))
+        self.model_box.set(values.get("model", ""))
+        self.hosts.delete(0, "end")
+        for host in values.get("trusted_hosts", []):
+            self.hosts.insert("end", host)
+
+    def collect(self):
+        data = {}
+        for key, var in self.vars.items():
+            data[key] = var.get()
+        data["disabled_tools"] = [k for k, v in self.tool_vars.items() if not v.get()]
+        data["default_mode"] = next((k for l, k in MODES if l == self.mode_box.get()), "ctf")
+        data["model"] = self.model_box.get().strip()
+        data["trusted_hosts"] = list(self.hosts.get(0, "end"))
+        return data
+
+    def reset(self):
+        self.populate(app_settings.DEFAULTS)  # not saved until Save is pressed
+
+    def save(self):
+        new = app_settings.save(self.collect())  # validates and clamps every value
+        self.parent.apply_settings(new)
+        self.destroy()
+
+    # ---- helpers ----
+    def add_host(self):
+        host = urllib.parse.urlsplit(self.new_host.get().strip() if "://" in self.new_host.get()
+                                     else "//" + self.new_host.get().strip()).hostname
+        if host and host.lower() not in self.hosts.get(0, "end"):
+            self.hosts.insert("end", host.lower())
+        self.new_host.delete(0, "end")
+
+    def remove_host(self):
+        for i in reversed(self.hosts.curselection()):
+            self.hosts.delete(i)
+
+    def refresh_models(self):
+        if omniroute_launcher is None:
+            return
+
+        def work():
+            try:
+                models = omniroute_launcher.list_models()
+                self.after(0, lambda: self.model_box.config(values=models))
+                self.after(0, lambda: self.parent.status.config(text=f"{len(models)} models from OmniRoute"))
+            except Exception as exc:
+                self.after(0, lambda: messagebox.showerror(
+                    "Model list", f"Could not read the model list from OmniRoute:\n{exc}", parent=self))
+
+        threading.Thread(target=work, daemon=True).start()
 
 
 class C2ToolsWindow(tk.Toplevel):
@@ -627,4 +1063,12 @@ class C2ToolsWindow(tk.Toplevel):
 
 
 if __name__ == "__main__":
-    AgentGUI().mainloop()
+    # Launched without a console (pythonw or the exe), so show a startup crash in a dialog.
+    try:
+        AgentGUI().mainloop()
+    except Exception:
+        import traceback
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("CTF Agent could not start", traceback.format_exc()[-1500:])
+        raise
