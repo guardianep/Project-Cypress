@@ -41,7 +41,7 @@ jobs:
         run: echo "Scope is ${{ inputs.url }} - operator confirmed authorized at dispatch"
       - name: Run read-only lifecycle stages
         run: |
-          python3 lifecycle/ctf_lifecycle.py scope --url "${{ inputs.url }}" --note "${{ inputs.note }}"
+          python3 lifecycle/ctf_lifecycle.py scope --url "${{ inputs.url || 'https://20260914.gm.neu-ctf.club/' }}" --note "${{ inputs.note || 'branch validation run' }}""
           python3 lifecycle/ctf_lifecycle.py recon
           python3 lifecycle/ctf_lifecycle.py collect
           python3 lifecycle/ctf_lifecycle.py triage
