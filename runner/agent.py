@@ -13,6 +13,13 @@ from tools import (
 from web_tools import (
     cloak_check, cypress_inspect, http_download, http_fetch, pin_url, sample_page, set_scope,
 )
+from analysis_tools import (
+    checksec, decode, file_hashes, grep_files, hash_identify, notes, read_range, reset_notes, rsa_solve,
+)
+# Tools that run external programs in Kali (WSL on Windows). Importing this never fails even if the
+# programs are not installed -- each tool checks for its own program and returns a short message if
+# it is missing, same as every tool in tools.py.
+from linux_tools import disk, gdb_static, john_crack, memory, pcap, r2_run, stegseek_crack
 
 # Optional C2 lab tools. Only present if the operator has configured them (see
 # ADVERSARY_LAB.md); the agent gets read-only status calls directly, and can only
@@ -72,6 +79,10 @@ WEB_SYSTEM = (
 FILE_TOOLS = {
     "list_files", "read_file", "run_tool", "crack_zip", "extract_steghide", "extract_zip",
     "decompile_java", "extract_plain_zip", "try_steghide",
+    # Pure-Python helpers (analysis_tools.py)
+    "read_range", "grep_files", "file_hashes", "checksec", "notes", "decode", "hash_identify", "rsa_solve",
+    # External programs in Kali (linux_tools.py). gdb_static and r2_run never run the challenge binary.
+    "pcap", "memory", "disk", "r2_run", "gdb_static", "stegseek_crack", "john_crack",
 }
 # Phrases in the prompt that switch local files back on for a run that also has a URL.
 _FILES_OK_RE = re.compile(
@@ -276,6 +287,99 @@ TOOLS = [
             "name": {"type": "string"},
             "passwords": {"type": "array", "items": {"type": "string"}}},
             "required": ["name", "passwords"]}}},
+    {"type": "function", "function": {
+        "name": "read_range",
+        "description": "Read part of a challenge file as a hex+ASCII dump (or decoded text) at a given byte offset. Use this for bytes beyond what read_file shows, up to 4096 bytes per call.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "offset": {"type": "integer"}, "length": {"type": "integer"},
+            "mode": {"type": "string", "enum": ["hex", "text"]}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "grep_files",
+        "description": "Search file contents under the challenges folder (or one sub-folder) for a pattern (plain text or regex). Shows the byte offset and surrounding context of each match.",
+        "parameters": {"type": "object", "properties": {
+            "pattern": {"type": "string"}, "path": {"type": "string"},
+            "fixed": {"type": "boolean", "description": "true = treat pattern as literal text, not regex"},
+            "ignore_case": {"type": "boolean"}},
+            "required": ["pattern"]}}},
+    {"type": "function", "function": {
+        "name": "file_hashes",
+        "description": "md5/sha1/sha256, size, Shannon entropy and printable-byte ratio for a challenge file. High entropy suggests compressed, encrypted or packed data.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "checksec",
+        "description": "Exploit-mitigation facts for an ELF or Windows PE file read directly from the header (PIE/ASLR, NX/DEP, RELRO, stack canary, FORTIFY, Control Flow Guard). Nothing is run.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "notes",
+        "description": "A scratchpad that survives tool-output trimming. action='add' with text to record a fact you want to remember later in the run; action='read' (default) to see everything noted so far; action='clear' to empty it.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["add", "read", "clear"]}, "text": {"type": "string"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "decode",
+        "description": "Decode or decrypt text: method='auto' tries layered encodings (base64/hex/url/binary/decimal/rot13/atbash/morse/zlib/gzip) and reports the best guesses; or name a specific method (base64, base32, base58, hex, url, binary, decimal, rot13, rot_n for all 25 Caesar shifts, atbash, morse, zlib, gzip, reverse, xor_single to try all 256 single-byte keys, xor_key with a known key).",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"}, "method": {"type": "string"}, "key": {"type": "string"}},
+            "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "hash_identify",
+        "description": "Guess a hash's algorithm from its shape (length and format) and give the matching hashcat mode and John the Ripper format name, so you know what to pass to john_crack.",
+        "parameters": {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}}},
+    {"type": "function", "function": {
+        "name": "rsa_solve",
+        "description": "Offline RSA attacks on n/e/c (decimal or 0x hex): given p and q, tiny e (integer root), small factors, Fermat (close primes), Wiener (small private exponent), and a shared factor with another modulus you provide. Returns the private key and decrypted plaintext when an attack succeeds.",
+        "parameters": {"type": "object", "properties": {
+            "n": {"type": "string"}, "e": {"type": "string"}, "c": {"type": "string"},
+            "p": {"type": "string"}, "q": {"type": "string"},
+            "extra_n": {"type": "array", "items": {"type": "string"}, "description": "other RSA moduli from the same challenge, to look for a shared prime factor"}},
+            "required": ["n"]}}},
+    {"type": "function", "function": {
+        "name": "pcap",
+        "description": "Analyse a network capture with tshark. action: summary (default), conversations, http (requests), dns (queries), tls_sni (TLS server names), follow (arg: stream number or 'udp:N', reassembles a stream), filter (arg: a Wireshark display filter), export_http (saves HTTP response bodies into a folder next to the file).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "action": {"type": "string", "enum": ["summary", "conversations", "http", "dns", "tls_sni", "follow", "filter", "export_http"]},
+            "arg": {"type": "string"}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "memory",
+        "description": "Analyse a memory dump with Volatility 3. plugin must be one of: windows.info, windows.pslist, windows.pstree, windows.psscan, windows.cmdline, windows.netscan, windows.netstat, windows.filescan, windows.dlllist, windows.envars, windows.malfind, windows.registry.hivelist, windows.consoles, windows.svcscan, windows.handles, linux.pslist, linux.pstree, linux.bash, linux.lsof, linux.lsmod, banners.Banners. pid narrows dlllist/envars/handles/malfind/lsof to one process.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "plugin": {"type": "string"}, "pid": {"type": "integer"}},
+            "required": ["name", "plugin"]}}},
+    {"type": "function", "function": {
+        "name": "disk",
+        "description": "Analyse a disk image with the Sleuth Kit. action: mmls (list partitions, start here), fsstat (filesystem details, needs offset in sectors from mmls), fls (list files; recursive by default, or the contents of one directory given its inode), istat (details of one inode), icat (save one file by inode into the challenges folder, then previews it).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "action": {"type": "string", "enum": ["mmls", "fsstat", "fls", "istat", "icat"]},
+            "offset": {"type": "integer"}, "inode": {"type": "string"}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "r2_run",
+        "description": "Static (read-only) radare2 analysis of a binary -- the file is never executed. commands is a list or ';'-separated string of: iI ii iE iS iz izz is iM (header/import/export/string/section info), afl aflc afi (function list/info), pdf pdc pdd pd (disassemble/decompile a function or N instructions), px pxw ps (hex/string dump), axt axf (cross-references), s f fs (seek/flag/flag-space), each optionally with '@ symbol-or-address'. Analysis (aa) runs first automatically.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "commands": {"type": "array", "items": {"type": "string"}}},
+            "required": ["name", "commands"]}}},
+    {"type": "function", "function": {
+        "name": "gdb_static",
+        "description": "Inspect a binary with gdb WITHOUT running it -- there is no tool that starts a challenge program. commands is a list or ';'-separated string of: 'info functions|variables|files|sharedlibrary|symbol <x>|address <x>|line <x>', 'disassemble [/r] [function]', 'x/<count><format> <address-or-symbol>' (e.g. x/20i main, x/8xg 0x4010a0), 'print[/x] <symbol>'. Anything that would run the program (run, start, call, set, shell) is refused.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "commands": {"type": "array", "items": {"type": "string"}}},
+            "required": ["name", "commands"]}}},
+    {"type": "function", "function": {
+        "name": "stegseek_crack",
+        "description": "Crack a steghide passphrase quickly with stegseek. mode='wordlist' (default; optional challenge-local wordlist, else rockyou) or mode='seed' (tries every steghide seed value, no wordlist needed -- good when the passphrase isn't in a dictionary).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "wordlist": {"type": "string"}, "mode": {"type": "string", "enum": ["wordlist", "seed"]}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "john_crack",
+        "description": "Crack a password hash, or a password-protected .zip/.rar/.pdf/.7z, with John the Ripper and a wordlist (default rockyou, or a challenge-local file). Use hash_identify first to pick fmt. Set is_file=true and hash_or_file=a challenge filename to crack a protected archive directly (its hash is extracted automatically); otherwise hash_or_file is the hash text itself.",
+        "parameters": {"type": "object", "properties": {
+            "hash_or_file": {"type": "string"}, "fmt": {"type": "string"}, "wordlist": {"type": "string"},
+            "is_file": {"type": "boolean"}},
+            "required": ["hash_or_file"]}}},
     {"type": "function", "function": {
         "name": "http_fetch",
         "description": "Send an HTTP request to the web challenge site (only that host is allowed). Use it to read page source, JS files, robots.txt, API endpoints, response headers and Set-Cookie. url may be a full URL or a path like /login. Long bodies are paged: pass offset to read further.",
@@ -519,6 +623,36 @@ def run_call(call):
         return extract_plain_zip(args["name"])
     if name == "try_steghide":
         return try_steghide(args["name"], args.get("passwords", []))
+    if name == "read_range":
+        return read_range(args["name"], args.get("offset", 0), args.get("length", 512), args.get("mode", "hex"))
+    if name == "grep_files":
+        return grep_files(args["pattern"], args.get("path", ""), args.get("fixed", False), args.get("ignore_case", True))
+    if name == "file_hashes":
+        return file_hashes(args["name"])
+    if name == "checksec":
+        return checksec(args["name"])
+    if name == "notes":
+        return notes(args.get("action", "read"), args.get("text", ""))
+    if name == "decode":
+        return decode(args["text"], args.get("method", "auto"), args.get("key"))
+    if name == "hash_identify":
+        return hash_identify(args["value"])
+    if name == "rsa_solve":
+        return rsa_solve(args["n"], args.get("e", 65537), args.get("c"), args.get("p"), args.get("q"), args.get("extra_n"))
+    if name == "pcap":
+        return pcap(args["name"], args.get("action", "summary"), args.get("arg"))
+    if name == "memory":
+        return memory(args["name"], args["plugin"], args.get("pid"))
+    if name == "disk":
+        return disk(args["name"], args.get("action", "mmls"), args.get("offset", 0), args.get("inode"))
+    if name == "r2_run":
+        return r2_run(args["name"], args["commands"])
+    if name == "gdb_static":
+        return gdb_static(args["name"], args["commands"])
+    if name == "stegseek_crack":
+        return stegseek_crack(args["name"], args.get("wordlist"), args.get("mode", "wordlist"))
+    if name == "john_crack":
+        return john_crack(args["hash_or_file"], args.get("fmt", "auto"), args.get("wordlist"), args.get("is_file", False))
     if name == "http_fetch":
         return http_fetch(args["url"], args.get("method", "GET"), args.get("headers"), args.get("body"), args.get("offset", 0))
     if name == "http_download":

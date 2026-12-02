@@ -40,6 +40,12 @@ The first filename-looking token in the prompt is the main target (`[target] ...
 ## Allowed analysis commands (run_tool)
 file, strings, exiftool, binwalk, steghide, zsteg, foremost, pngcheck, xxd, objdump, readelf. Plus `jadx` for .jar and .apk (`sudo apt install jadx` in Kali).
 
+## Other analysis tools (runner/analysis_tools.py, runner/linux_tools.py)
+- `analysis_tools.py`: pure Python, no subprocess, no network. read_range, grep_files, file_hashes, checksec, notes, decode, hash_identify, rsa_solve.
+- `linux_tools.py`: external programs in Kali, started with `wsl --exec` (no shell, nothing interpreted). pcap (tshark), memory (Volatility 3, plugin allowlist excludes credential-dump plugins), disk (Sleuth Kit), r2_run (radare2) and gdb_static (gdb) are read-only/static — **neither ever runs the target binary**, by allowlist. stegseek_crack, john_crack use wordlists only.
+- There is deliberately no tool that executes a challenge binary (no pwn/exploit runner). Do not add one without discussing it first — it is the one category excluded from "add every useful tool."
+- Each of these has its own toggle in `settings.py` TOOL_GROUPS / the Settings window. `set_up.py --install-kali-tools` installs the apt packages (tshark, sleuthkit, radare2, gdb, stegseek, john) and pip-installs volatility3 via pipx.
+
 ## Web and recon runs (runner/agent.py, runner/web_tools.py)
 - A URL in the prompt makes it a web run. File tools are not offered to the model unless the prompt says "also check the files", "local files" or "challenges folder". Tools: `http_fetch`, `http_download`, `cypress_inspect`, `cloak_check`, `sample_page`.
 - GUI mode buttons (run_gui.bat) put `[mode: ctf|recon|blue|red]` at the start of the prompt. ctf is a flag hunt. recon, blue and red are passive recon: no flag, the run ends with `report_findings`, and the report gets code-built indicator tables (hosts, lookalikes, downloads, redirects, Cloudflare tokens, cloak check). Modes change the objective and wording only, never tools or scope.

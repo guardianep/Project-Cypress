@@ -86,6 +86,9 @@ sudo apt update
 sudo apt install -y binutils binwalk steghide foremost pngcheck xxd file fcrackzip unzip
 sudo apt install -y jadx    # for .jar and .apk files
 sudo apt install -y ruby ruby-dev build-essential && sudo gem install zsteg
+# For pcap/memory/disk/radare2/gdb/stegseek/john_crack (see Available tools below):
+sudo apt install -y tshark sleuthkit radare2 gdb stegseek john
+pipx install volatility3   # or: pip install --break-system-packages volatility3
 ```
 
 `exiftool` runs natively on Windows (`winget install --id OliverBetz.ExifTool -e`, or `python set_up.py --install-exiftool`).
@@ -264,6 +267,33 @@ The model can call these tools during a run:
 | `report_flag` | Submit the found flag and end the run |
 
 Allowed `run_tool` commands: `file`, `strings`, `exiftool`, `binwalk`, `steghide` (info only), `zsteg`, `foremost`, `pngcheck`, `xxd`, `objdump`, `readelf` (objdump and readelf accept a fixed set of flags).
+
+**Built-in helpers** (pure Python, no external programs, `runner/analysis_tools.py`):
+
+| Tool | What it does |
+|---|---|
+| `read_range` | Hex+ASCII dump or decoded text at any byte offset, beyond what `read_file` shows |
+| `grep_files` | Search file contents under `challenges/` (text or regex) with byte offsets and context |
+| `file_hashes` | md5/sha1/sha256, size, Shannon entropy, printable-byte ratio |
+| `checksec` | PIE/ASLR, NX/DEP, RELRO, stack canary, FORTIFY, Control Flow Guard — read from the file header, nothing is run |
+| `notes` | A scratchpad that survives output trimming, so the agent can record facts mid-run |
+| `decode` | Layered auto-decode (base64/hex/url/binary/decimal/rot13/atbash/morse/zlib/gzip), or a named method including `xor_single` (all 256 keys) and `rot_n` (all 25 Caesar shifts) |
+| `hash_identify` | Guess a hash's algorithm from its shape; gives the hashcat mode and John format name |
+| `rsa_solve` | Offline RSA attacks: given p/q, tiny e, small factors, Fermat, Wiener, shared factor with another modulus |
+
+**External-program tools** (`runner/linux_tools.py`, run in Kali):
+
+| Tool | What it does |
+|---|---|
+| `pcap` | Network capture analysis with tshark: summary, conversations, http, dns, tls_sni, stream follow, display filter, HTTP object export |
+| `memory` | Memory-dump analysis with Volatility 3 (a fixed plugin allowlist; credential-dump plugins are excluded) |
+| `disk` | Disk-image analysis with the Sleuth Kit: mmls, fsstat, fls, istat, icat |
+| `r2_run` | Static radare2 analysis (info, function list, disassembly/decompile, hex/string dump, cross-references) — **the binary is never executed** |
+| `gdb_static` | gdb used only to read a binary's symbols and disassembly — **there is no tool that runs a challenge program**; `run`/`start`/`call`/`shell`/`set` are refused |
+| `stegseek_crack` | Fast steghide passphrase cracking (wordlist or seed mode) |
+| `john_crack` | Crack a hash or a password-protected zip/rar/pdf/7z with John the Ripper |
+
+Every tool can be switched off individually in **Settings**. None of them execute a challenge binary; reverse-engineering tools (`r2_run`, `gdb_static`, `objdump`, `readelf`, `checksec`) are static-analysis only.
 
 **Web tools** (used when the prompt has a URL; locked to that site):
 
