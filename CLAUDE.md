@@ -30,11 +30,25 @@ The first filename-looking token in the prompt is the main target (`[target] ...
 ## Allowed analysis commands (run_tool)
 file, strings, exiftool, binwalk, steghide, zsteg, foremost, pngcheck, xxd, objdump, readelf. Plus `jadx` for .jar and .apk (`sudo apt install jadx` in Kali).
 
+## Web and recon runs (runner/agent.py, runner/web_tools.py)
+- A URL in the prompt makes it a web run. File tools are not offered to the model unless the prompt says "also check the files", "local files" or "challenges folder". Tools: `http_fetch`, `http_download`, `cypress_inspect`, `cloak_check`, `sample_page`.
+- GUI mode buttons (run_gui.bat) put `[mode: ctf|recon|blue|red]` at the start of the prompt. ctf is a flag hunt. recon, blue and red are passive recon: no flag, the run ends with `report_findings`, and the report gets code-built indicator tables (hosts, lookalikes, downloads, redirects, Cloudflare tokens, cloak check). Modes change the objective and wording only, never tools or scope.
+- Scope: the URL's host, plus any extra URLs in the prompt. Flag hunts follow redirects to new hosts (max 5 hosts). Recon runs do not unless the prompt says "follow redirects". "don't follow redirects" or "that site only" turns it off. Scripts and redirect targets on other hosts are listed, not fetched.
+- Recon is passive by design: only URLs the site links, loads or redirects to. No path guessing (no /.env, /flag, /admin), no forms, no logins, no route probing. Do not add any of that for third-party hosts. For a site the user owns, ask first.
+- `http_fetch` only sends model-set headers from an allowlist (`HEADER_ALLOW`); `x-*` headers are allowed in flag hunts only. A URL a few characters off the target path is corrected to the target (`pin_url`).
+- `cypress_inspect` needs `cd tools/web && npm install`. It runs the page's JavaScript on this machine, and the browser fetches whatever the page references, outside the scope lock. For hostile sites use a VM.
+- Output: full log in `output/`, run report in `writeups/runs/`, downloaded scripts in `output/web/` (saved as .txt, never executed).
+
 ## Status
 - Solved and accepted on Root-Me: ch1, ch2.
 - Solved: ch15.exe (32-bit Windows crackme). Found by static analysis. The password is in the check function at 0x401726. Writeup still to do.
 - Stego test image (ctf_lsb_test.png) and password-protected zip (secret.zip) are handled by the agent.
 - Friend's repo (The-Grand-Combination-) is merged into this repo as of 2026-12-01. Push only to the remote named `cypress`. Never push to `origin` or `friend`.
+- The agent now has lab C2 tools (Caldera/Sliver): read-only status calls run directly, but
+  anything that changes server state only gets queued in `runner/c2_requests.json` and needs
+  a human to approve it in the GUI's C2 Lab Tools window. See `runner/ADVERSARY_LAB.md`,
+  `runner/c2_queue.py`. Never add a tool that lets the agent call `create_operation`,
+  `start_listener`, or `generate_implant` directly.
 - Optional: model combo cleanup, can wait.
 
 ## Next steps

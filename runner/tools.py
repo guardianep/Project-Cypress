@@ -107,6 +107,9 @@ def run_tool(command, name):
     if not parts:
         return "empty command"
     tool, extra = parts[0], parts[1:]
+    if tool == "objdump":
+        # Models often write -Mintel or -Matt; objdump accepts that, the allowlist wants two tokens.
+        extra = [t for a in extra for t in (("-M", a[2:]) if a in ("-Mintel", "-Matt") else (a,))]
     if tool not in ALLOWED_COMMANDS:
         return f"command not allowed: {tool}. Allowed: {sorted(ALLOWED_COMMANDS)}"
     if extra and tool not in ("objdump", "readelf"):
@@ -116,6 +119,17 @@ def run_tool(command, name):
     if tool == "readelf" and any(a not in READELF_FLAGS for a in extra):
         return f"readelf flag not allowed in: {command}. Allowed flags: -h -S -s -l -a"
     path = _safe_path(name)
+    if tool == "readelf":
+        # readelf only reads ELF. Say so instead of spending a step on "not ELF" from WSL.
+        try:
+            with path.open("rb") as handle:
+                magic = handle.read(2)
+        except OSError:
+            magic = b""
+        if magic == b"MZ":
+            return (f"{name} is a Windows PE file, not ELF, so readelf does not apply. "
+                    "Use objdump -f (entry point), objdump -x (sections and imports), "
+                    "objdump -d -M intel, and strings.")
     if tool in WSL_TOOLS:
         target = _linux_path(path)
         if tool == "steghide":

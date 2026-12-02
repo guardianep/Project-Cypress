@@ -8,6 +8,7 @@ Run with:  python gui.py   (or double-click run_gui.bat)
 """
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,10 @@ try:
     import sliver_client
 except Exception:
     sliver_client = None
+try:
+    import c2_queue
+except Exception:
+    c2_queue = None
 
 HERE = Path(__file__).resolve().parent
 OUTPUT = HERE.parent / "output"
@@ -42,83 +47,187 @@ DEFAULT_PROMPT = PROMPT_TEMPLATE.format(name="ch15.exe")
 WEB_PROMPT_TEMPLATE = "The challenge is a web challenge at {url}. Find the flag. Use http_fetch and cypress_inspect on that site and report it when found."
 
 
+MODES = [("CTF flag hunt", "ctf"), ("Passive recon", "recon"), ("Blue team", "blue"), ("Red team (analysis)", "red")]
+MODE_TAG = re.compile(r"^\[mode:\s*\w+\]\s*")
+
+
+# Soft dark palette: low glare, one accent colour.
+BG = "#1e2128"        # window
+PANEL = "#272b34"     # cards, buttons
+FIELD = "#1a1d23"     # inputs and log
+BORDER = "#363b47"
+TEXT = "#d7dae0"
+MUTED = "#8b93a1"
+ACCENT = "#6aa5e8"
+ACCENT_DIM = "#2f4a6b"
+GOOD = "#7bc47f"
+BAD = "#e07a7a"
+DROP_IDLE = PANEL
+DROP_HOT = "#2d3b52"
+UI_FONT = ("Segoe UI", 10)
+MONO_FONT = ("Consolas", 10)
+
+
+def _hover(widget, normal, hot):
+    widget.bind("<Enter>", lambda e: widget.config(bg=hot) if str(widget["state"]) != "disabled" else None)
+    widget.bind("<Leave>", lambda e: widget.config(bg=normal))
+
+
+def make_button(parent, text, command, primary=False, **kw):
+    normal, hot = (ACCENT, "#8bbcf0") if primary else (PANEL, BORDER)
+    b = tk.Button(parent, text=text, command=command, bg=normal, activebackground=hot,
+                  fg="#10131a" if primary else TEXT, activeforeground="#10131a" if primary else TEXT,
+                  disabledforeground=MUTED, relief="flat", bd=0, padx=14, pady=6, cursor="hand2",
+                  font=("Segoe UI Semibold", 10) if primary else UI_FONT, **kw)
+    _hover(b, normal, hot)
+    return b
+
+
+def make_section(parent, title):
+    """A small muted heading above a group of controls."""
+    wrap = tk.Frame(parent, bg=BG)
+    wrap.pack(fill="x", pady=(10, 0))
+    tk.Label(wrap, text=title.upper(), bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(0, 4))
+    return wrap
+
+
 class AgentGUI(BaseTk):
     def __init__(self):
         super().__init__()
         self.title("CTF Agent")
-        self.geometry("820x680")
+        self.geometry("880x720")
+        self.minsize(720, 560)
+        self.configure(bg=BG)
+        # Defaults for every classic tk widget, including the C2 window.
+        for pattern, value in (
+            ("*Background", BG), ("*Foreground", TEXT), ("*Font", UI_FONT),
+            ("*Entry.Background", FIELD), ("*Entry.insertBackground", TEXT),
+            ("*Entry.relief", "flat"), ("*Entry.highlightThickness", 1),
+            ("*Entry.highlightBackground", BORDER), ("*Entry.highlightColor", ACCENT),
+            ("*Listbox.Background", FIELD), ("*Listbox.relief", "flat"),
+            ("*Listbox.highlightThickness", 1), ("*Listbox.highlightBackground", BORDER),
+            ("*Listbox.selectBackground", ACCENT_DIM), ("*Listbox.selectForeground", TEXT),
+            ("*Text.Background", FIELD), ("*Text.relief", "flat"), ("*Text.insertBackground", TEXT),
+            ("*Button.Background", PANEL), ("*Button.relief", "flat"), ("*Button.borderWidth", 0),
+            ("*Button.activeBackground", BORDER), ("*Button.activeForeground", TEXT),
+            ("*Checkbutton.selectColor", FIELD), ("*Checkbutton.activeBackground", BG),
+            ("*LabelFrame.Foreground", MUTED), ("*LabelFrame.relief", "groove"),
+        ):
+            self.option_add(pattern, value)
         self.queue = queue.Queue()
         self.proc = None
         self.files = []  # names inside the challenges folder, in the order they were added
 
-        # Drop zone
-        zone_text = ("Drop challenge files or folders here" if HAS_DND
+        outer = tk.Frame(self, bg=BG, padx=18, pady=14)
+        outer.pack(fill="both", expand=True)
+
+        header = tk.Frame(outer, bg=BG)
+        header.pack(fill="x")
+        tk.Label(header, text="CTF Agent", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 16)).pack(side="left")
+        self.status = tk.Label(header, text="Ready", bg=BG, fg=MUTED, anchor="e")
+        self.status.pack(side="right")
+
+        # Target: files or a URL
+        make_section(outer, "Target")
+        zone_text = ("Drop challenge files or folders here, or use Browse" if HAS_DND
                      else "Drag and drop unavailable (pip install tkinterdnd2). Use Browse.")
-        self.drop = tk.Label(self, text=zone_text, relief="groove", bd=2, height=4,
-                             font=("Segoe UI", 11), bg="#f3f3f3")
-        self.drop.pack(fill="x", padx=10, pady=(10, 4))
+        self.drop = tk.Label(outer, text=zone_text, bg=DROP_IDLE, fg=MUTED, height=3,
+                             highlightthickness=1, highlightbackground=BORDER, font=UI_FONT)
+        self.drop.pack(fill="x")
         if HAS_DND:
             for w in (self.drop, self):
                 w.drop_target_register(DND_FILES)
                 w.dnd_bind("<<Drop>>", self.on_drop)
-                w.dnd_bind("<<DropEnter>>", lambda e: self.drop.config(bg="#d9ecff"))
-                w.dnd_bind("<<DropLeave>>", lambda e: self.drop.config(bg="#f3f3f3"))
+                w.dnd_bind("<<DropEnter>>", lambda e: self.drop.config(bg=DROP_HOT))
+                w.dnd_bind("<<DropLeave>>", lambda e: self.drop.config(bg=DROP_IDLE))
 
-        # File list
-        mid = tk.Frame(self, padx=10)
-        mid.pack(fill="x")
-        self.listbox = tk.Listbox(mid, height=4, exportselection=False, font=("Consolas", 10))
+        mid = tk.Frame(outer, bg=BG)
+        mid.pack(fill="x", pady=(8, 0))
+        self.listbox = tk.Listbox(mid, height=3, exportselection=False, font=MONO_FONT, activestyle="none")
         self.listbox.pack(side="left", fill="x", expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_select)
-        side = tk.Frame(mid)
-        side.pack(side="left", padx=6)
-        tk.Button(side, text="Browse...", width=12, command=self.browse).pack(pady=1)
-        tk.Button(side, text="Clear list", width=12, command=self.clear_files).pack(pady=1)
-        tk.Label(self, text="Click a file to make it the main target.", anchor="w",
-                 fg="#666").pack(fill="x", padx=10)
+        side = tk.Frame(mid, bg=BG)
+        side.pack(side="left", padx=(8, 0))
+        make_button(side, "Browse...", self.browse).pack(fill="x", pady=(0, 4))
+        make_button(side, "Clear list", self.clear_files).pack(fill="x")
+        tk.Label(outer, text="Click a file to make it the main target.", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(4, 0))
 
-        # Web challenge URL
-        urlrow = tk.Frame(self, padx=10, pady=4)
-        urlrow.pack(fill="x")
-        tk.Label(urlrow, text="Web URL:").pack(side="left")
-        self.url = tk.Entry(urlrow, font=("Segoe UI", 10))
-        self.url.pack(side="left", fill="x", expand=True, padx=8)
+        urlrow = tk.Frame(outer, bg=BG)
+        urlrow.pack(fill="x", pady=(8, 0))
+        tk.Label(urlrow, text="Web URL", bg=BG, fg=MUTED).pack(side="left")
+        self.url = tk.Entry(urlrow, font=UI_FONT)
+        self.url.pack(side="left", fill="x", expand=True, padx=8, ipady=5)
         self.url.bind("<Return>", lambda e: self.use_url())
-        tk.Button(urlrow, text="Use URL", width=12, command=self.use_url).pack(side="left")
+        make_button(urlrow, "Use URL", self.use_url).pack(side="left")
+
+        # Mode buttons: they tag the prompt as "[mode: x]", which agent.py reads.
+        make_section(outer, "Mode")
+        modes = tk.Frame(outer, bg=BG)
+        modes.pack(fill="x")
+        self.mode = tk.StringVar(value="ctf")
+        for label, key in MODES:
+            tk.Radiobutton(modes, text=label, value=key, variable=self.mode, indicatoron=False,
+                           bg=PANEL, fg=TEXT, selectcolor=ACCENT_DIM, activebackground=BORDER,
+                           activeforeground=TEXT, relief="flat", bd=0, padx=14, pady=6, cursor="hand2",
+                           font=UI_FONT, command=self.apply_mode).pack(side="left", padx=(0, 4))
 
         # Prompt and run controls
-        top = tk.Frame(self, padx=10, pady=8)
+        make_section(outer, "Prompt")
+        top = tk.Frame(outer, bg=BG)
         top.pack(fill="x")
-        tk.Label(top, text="Prompt:").pack(side="left")
-        self.prompt = tk.Entry(top, font=("Segoe UI", 10))
+        self.prompt = tk.Entry(top, font=UI_FONT)
         self.prompt.insert(0, DEFAULT_PROMPT)
-        self.prompt.pack(side="left", fill="x", expand=True, padx=8)
-        self.run_btn = tk.Button(top, text="Run", width=10, command=self.run)
-        self.run_btn.pack(side="left")
-        self.stop_btn = tk.Button(top, text="Stop", width=8, command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=4)
+        self.prompt.pack(side="left", fill="x", expand=True, ipady=6)
+        self.run_btn = make_button(top, "Run", self.run, primary=True, width=8)
+        self.run_btn.pack(side="left", padx=(10, 0))
+        self.stop_btn = make_button(top, "Stop", self.stop, width=6, state="disabled")
+        self.stop_btn.pack(side="left", padx=(6, 0))
 
-        self.log = scrolledtext.ScrolledText(self, font=("Consolas", 10), wrap="word")
-        self.log.pack(fill="both", expand=True, padx=10)
+        # Output
+        make_section(outer, "Output")
+        self.log = scrolledtext.ScrolledText(
+            outer, font=MONO_FONT, wrap="word", bg=FIELD, fg=TEXT, insertbackground=TEXT,
+            relief="flat", padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER,
+            selectbackground=ACCENT_DIM)
+        self.log.pack(fill="both", expand=True)
+        self.log.tag_config("info", foreground=ACCENT)
+        self.log.tag_config("good", foreground=GOOD)
+        self.log.tag_config("bad", foreground=BAD)
+        self.log.tag_config("dim", foreground=MUTED)
 
-        bottom = tk.Frame(self, padx=10, pady=8)
-        bottom.pack(fill="x")
-        tk.Button(bottom, text="Clear", command=lambda: self.log.delete("1.0", "end")).pack(side="left")
-        tk.Button(bottom, text="Open output folder", command=self.open_output).pack(side="left", padx=6)
-        tk.Button(bottom, text="Open challenges folder", command=self.open_challenges).pack(side="left")
-        tk.Button(bottom, text="Open reports", command=self.open_reports).pack(side="left", padx=6)
-        tk.Button(bottom, text="C2 Lab Tools...", command=self.open_c2_tools).pack(side="left", padx=6)
-        self.status = tk.Label(bottom, text="Ready", anchor="w")
-        self.status.pack(side="left", padx=10)
+        bottom = tk.Frame(outer, bg=BG)
+        bottom.pack(fill="x", pady=(10, 0))
+        for text, cmd in (("Clear", lambda: self.log.delete("1.0", "end")),
+                          ("Output folder", self.open_output),
+                          ("Challenges folder", self.open_challenges),
+                          ("Reports", self.open_reports),
+                          ("C2 Lab Tools...", self.open_c2_tools)):
+            make_button(bottom, text, cmd).pack(side="left", padx=(0, 6))
 
         self.after(100, self.pump)
+
+    def add_log(self, line):
+        """Append one line of agent output, coloured by what it is."""
+        low = line.lower()
+        if line.startswith(("[mode]", "[scope]", "[web", "[recon]", "[report]", "[log]", "[target]")):
+            tag = "info"
+        elif line.startswith("RESULT:") and "no flag found" not in line:
+            tag = "good"
+        elif "refused" in low or "failed" in low or "error" in low or "no flag found" in low:
+            tag = "bad"
+        elif line.startswith("[") and "->" in line:
+            tag = "dim"
+        else:
+            tag = ""
+        self.log.insert("end", line, tag) if tag else self.log.insert("end", line)
 
     def open_c2_tools(self):
         C2ToolsWindow(self)
 
     # ---- file handling ----
     def on_drop(self, event):
-        self.drop.config(bg="#f3f3f3")
+        self.drop.config(bg=DROP_IDLE)
         self.add_paths(self.tk.splitlist(event.data))
 
     def browse(self):
@@ -152,11 +261,21 @@ class AgentGUI(BaseTk):
             self.select_target(added[0])
             self.status.config(text=f"Added {len(added)} item(s) to challenges/")
 
+    def set_prompt(self, text):
+        """Replace the prompt, keeping the current mode tag (ctf is the default and needs no tag)."""
+        text = MODE_TAG.sub("", text)
+        tag = f"[mode: {self.mode.get()}] " if self.mode.get() != "ctf" else ""
+        self.prompt.delete(0, "end")
+        self.prompt.insert(0, tag + text)
+
+    def apply_mode(self):
+        self.set_prompt(self.prompt.get())
+        self.status.config(text=f"Mode: {self.mode.get()}")
+
     def select_target(self, name):
         idx = self.files.index(name)
         self.listbox.selection_set(idx)
-        self.prompt.delete(0, "end")
-        self.prompt.insert(0, PROMPT_TEMPLATE.format(name=name))
+        self.set_prompt(PROMPT_TEMPLATE.format(name=name))
 
     def on_select(self, _event):
         sel = self.listbox.curselection()
@@ -169,8 +288,7 @@ class AgentGUI(BaseTk):
             return
         if "://" not in url:
             url = "http://" + url
-        self.prompt.delete(0, "end")
-        self.prompt.insert(0, WEB_PROMPT_TEMPLATE.format(url=url))
+        self.set_prompt(WEB_PROMPT_TEMPLATE.format(url=url))
         self.status.config(text="Web challenge prompt set")
 
     def clear_files(self):
@@ -210,7 +328,7 @@ class AgentGUI(BaseTk):
                     self.stop_btn.config(state="disabled")
                     self.status.config(text=f"Finished (exit {code})")
                 else:
-                    self.log.insert("end", item)
+                    self.add_log(item)
                     self.log.see("end")
         except queue.Empty:
             pass
@@ -239,25 +357,28 @@ class AgentGUI(BaseTk):
 class C2ToolsWindow(tk.Toplevel):
     """Caldera/Sliver controls for the user's own lab, gated by a session checkbox.
 
-    The agent process never calls caldera_client or sliver_client; nothing here changes
-    that. The checkbox below only controls what this human-operated window will do, and
-    it resets to unchecked every time this window opens -- it is never saved to disk.
-    Any action that changes server state (start a listener, generate an implant, start
-    an operation) still pops its own confirmation dialog naming exactly what will run,
-    in addition to the checkbox. Listing sessions/jobs/implants/operations is read-only
-    and only needs the checkbox.
+    The agent (agent.py) has read-only access to list_adversaries/list_operations and
+    list_sessions/list_jobs/list_implants, and can *request* a state-changing action
+    (start an operation, start a listener, generate an implant) -- but a request only
+    gets queued (see c2_queue.py). It never executes until approved below. The checkbox
+    controls what this window itself will run; it resets to unchecked every time this
+    window opens and is never saved to disk. Approving or denying a queued request also
+    requires the checkbox, and still pops its own confirmation dialog naming exactly what
+    will run. The buttons in the Caldera/Sliver panels below call the same functions
+    directly (for the human operator's own use), also behind the checkbox and a dialog.
     """
 
     def __init__(self, parent):
         super().__init__(parent)
         self.title("C2 Lab Tools -- Caldera / Sliver")
-        self.geometry("640x560")
+        self.geometry("640x700")
         self.enabled = tk.BooleanVar(value=False)
         self.controls = []  # widgets toggled by the checkbox
+        self._pending = []  # last loaded list of pending requests
 
         warn = ("These act on your own lab Caldera/Sliver servers only (see ADVERSARY_LAB.md).\n"
-                "The CTF agent never gets access to this, checkbox or not.")
-        tk.Label(self, text=warn, fg="#a00", justify="left", wraplength=600).pack(
+                "The CTF agent can only queue a request below; it cannot approve or run one.")
+        tk.Label(self, text=warn, fg=BAD, justify="left", wraplength=600).pack(
             fill="x", padx=10, pady=(10, 4))
 
         tk.Checkbutton(
@@ -265,20 +386,73 @@ class C2ToolsWindow(tk.Toplevel):
             variable=self.enabled, command=self.on_toggle,
         ).pack(anchor="w", padx=10, pady=4)
 
+        self._build_pending(self)
+
         nb = tk.Frame(self)
         nb.pack(fill="both", expand=True, padx=10, pady=4)
         self._build_caldera(nb)
         self._build_sliver(nb)
 
-        self.output = scrolledtext.ScrolledText(self, font=("Consolas", 9), height=10, wrap="word")
+        self.output = scrolledtext.ScrolledText(self, font=("Consolas", 9), height=8, wrap="word")
         self.output.pack(fill="both", expand=True, padx=10, pady=(4, 10))
 
         self.on_toggle()  # start disabled
+        self.refresh_pending()
+        self._poll_pending()
 
     # ---- layout helpers ----
     def _track(self, widget):
         self.controls.append(widget)
         return widget
+
+    def _build_pending(self, parent):
+        box = tk.LabelFrame(parent, text="Pending agent requests (require your approval)", padx=8, pady=6)
+        box.pack(fill="x", padx=10, pady=(0, 4))
+        self.pending_list = tk.Listbox(box, height=4, font=("Consolas", 9))
+        self.pending_list.pack(fill="x")
+        row = tk.Frame(box)
+        row.pack(fill="x", pady=(4, 0))
+        tk.Button(row, text="Refresh", command=self.refresh_pending).pack(side="left")
+        self._track(tk.Button(row, text="Approve selected", command=lambda: self.resolve_selected(True))).pack(side="left", padx=6)
+        self._track(tk.Button(row, text="Deny selected", command=lambda: self.resolve_selected(False))).pack(side="left")
+
+    def refresh_pending(self):
+        self.pending_list.delete(0, "end")
+        if c2_queue is None:
+            self._pending = []
+            self.pending_list.insert("end", "c2_queue could not be imported.")
+            return
+        self._pending = c2_queue.list_requests(status="pending")
+        if not self._pending:
+            self.pending_list.insert("end", "(no pending requests)")
+            return
+        for r in self._pending:
+            self.pending_list.insert(
+                "end", f"{r['id']}  {r['kind']}  {r['args']}  -- from: {r['context'][:60]!r}")
+
+    def _poll_pending(self):
+        self.refresh_pending()
+        self.after(5000, self._poll_pending)
+
+    def resolve_selected(self, approve):
+        sel = self.pending_list.curselection()
+        if not sel or not self._pending or sel[0] >= len(self._pending):
+            self.log("ERROR: select a pending request first.")
+            return
+        entry = self._pending[sel[0]]
+        verb = "Approve" if approve else "Deny"
+        if not self.confirm(f"{verb} {entry['kind']} request {entry['args']}\nfrom: {entry['context'][:200]!r}?"):
+            self.log("Cancelled.")
+            return
+
+        def work():
+            try:
+                result = c2_queue.resolve(entry["id"], approve)
+                self.after(0, lambda: (self.log(f"{verb}d {entry['id']}: {result}"), self.refresh_pending()))
+            except Exception as exc:
+                self.after(0, lambda: self.log(f"ERROR resolving {entry['id']}: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _build_caldera(self, parent):
         box = tk.LabelFrame(parent, text="Caldera", padx=8, pady=6)
