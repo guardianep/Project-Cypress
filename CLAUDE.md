@@ -12,6 +12,16 @@ A CTF solver. A local model (via OmniRoute) picks tools, the Python runner execu
 - writeups/  One markdown writeup per solved challenge. Commit these.
 - scripts/, tools/, app/, cves/  Helpers, tool wrappers, Electron GUI (not started), CVE notes.
 
+## Setup
+- `python set_up.py --check` reports what is installed (changes nothing); `python set_up.py` does the guided setup; `--yes` does the safe repo-local steps. System-wide installs need their own flag (`--install-omniroute`, `--install-kali-tools`, `--install-exiftool`, `--shortcut`, `--lock-omniroute`). It never prints the OmniRoute key.
+- `AI_set_up.md` is the guide users hand to their AI agent. When a requirement or step changes, update `set_up.py`, `AI_set_up.md` and `README.md` together.
+
+## Starting the GUI
+- Desktop shortcut "CTF Agent", or `CTF Agent.exe` in the repo root, or `runner\run_gui.bat` (`run_gui_debug.bat` keeps a console for errors). The exe is a tiny launcher built by `tools\launcher\build.ps1` (uses the C# compiler that ships with Windows; it is git ignored). It only starts `runner\gui.py` with pythonw.
+- The window starts OmniRoute itself if port 20128 is not answering (`runner/omniroute_launcher.py`: runs `omniroute --no-open` hidden and detached, so it keeps running after the window closes). The header shows "OmniRoute: running / starting / not running". Run also checks it and offers to continue if it cannot start.
+
+- Settings button (header) opens the Settings window: start or stop OmniRoute with the window, starting mode, clear output per run, open report when done, font size, which tools the agent may use (file tools, each web tool, C2 lab tools), model or combo (list from OmniRoute), max steps, max hosts, and the "do you own it or have permission?" check with a trusted-hosts list. Saved to `runner/settings.json` (git ignored) by `runner/settings.py`; the agent reads it at the start of every run, so it also applies to `python agent.py`. Never add a setting that turns off the scope lock or the passive-recon rules.
+
 ## How to run the agent
 From `runner/` on Windows:
 ```
