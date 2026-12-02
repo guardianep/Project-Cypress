@@ -7,12 +7,13 @@ import urllib.request
 
 from config import OMNIROUTE_API_KEY, OMNIROUTE_BASE_URL
 from tools import (
-    crack_zip, decompile_java, extract_plain_zip, extract_steghide, extract_zip, find_flags,
-    list_files, read_file, run_tool, try_steghide,
+    CHALLENGES_DIR, crack_zip, decompile_java, extract_plain_zip, extract_steghide, extract_zip,
+    find_flags, list_files, read_file, run_tool, try_steghide,
 )
 import web_tools
 from web_tools import (
-    cloak_check, cypress_inspect, http_download, http_fetch, pin_url, sample_page, set_scope,
+    cloak_check, cypress_inspect, http_download, http_fetch, pin_url, sample_page, security_headers,
+    set_scope, tech_fingerprint, tls_info,
 )
 from analysis_tools import (
     checksec, decode, file_hashes, grep_files, hash_identify, notes, read_range, reset_notes, rsa_solve,
@@ -387,6 +388,19 @@ TOOLS = [
             "is_file": {"type": "boolean"}},
             "required": ["hash_or_file"]}}},
     {"type": "function", "function": {
+        "name": "security_headers",
+        "description": "Check the target's response for common security headers (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, Cross-Origin-Opener-Policy) and whether its cookies set Secure/HttpOnly/SameSite. One normal GET, same as a browser visiting the page -- available in every mode, including passive recon.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "tls_info",
+        "description": "Check the target's TLS: negotiated protocol version and cipher, certificate subject/issuer/expiry and subject alt names, and whether the chain and hostname verify. A normal TLS handshake, same as a browser connecting -- available in every mode, including passive recon.",
+        "parameters": {"type": "object", "properties": {
+            "host": {"type": "string"}, "port": {"type": "integer"}}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "tech_fingerprint",
+        "description": "Guess the target's stack from one normal GET: Server/X-Powered-By headers, a <meta generator> tag, cookie names (PHPSESSID, laravel_session, csrftoken, ...), and common framework markers (WordPress, Laravel, Django, Next.js, Angular, React, Vue, ...) in the HTML. Best-effort pattern matching, not definitive. Available in every mode, including passive recon.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": []}}},
+    {"type": "function", "function": {
         "name": "nmap_scan",
         "description": "Scan the CTF target's ports with nmap. Only usable against the host named in this challenge's prompt (not any other address). mode: 'quick' (top 100 ports, fast, default), 'full' (all 65535 ports, slower), 'service' (version detection on given ports, or nmap's default set). CTF flag-hunt mode only -- unavailable in recon/blue/red mode.",
         "parameters": {"type": "object", "properties": {
@@ -517,14 +531,57 @@ _last_file = None  # the file the most recent tool call touched
 
 
 _IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+_DOMAIN_TOKEN_RE = re.compile(r"\b[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)+\b")
+
+
+def _looks_like_domain(token):
+    """A plausible bare domain, e.g. ehpserver.dev -- distinguished from a challenge filename (ch15.exe,
+    sample.txt) by (a) its last label being a real-looking TLD, same rule the IOC classifier uses
+    (2-letter ccTLD, or in _COMMON_TLDS) and (b) not actually existing as a file in challenges/, which
+    settles the genuinely ambiguous cases (a real file named, say, model.ai)."""
+    tld = token.rsplit(".", 1)[-1].lower()
+    if not (len(tld) == 2 or tld in _COMMON_TLDS):
+        return False
+    return not (CHALLENGES_DIR / token).is_file()
+
+
+def find_bare_domain(text):
+    """A domain with no http(s):// scheme, e.g. 'The challenge is ehpserver.dev' or 'test my site
+    example.com'. Only looked at when find_web_url() found nothing -- an explicit scheme always wins."""
+    for m in _DOMAIN_TOKEN_RE.finditer(text or ""):
+        token = m.group(0)
+        if "." in token and not _IPV4_RE.fullmatch(token) and _looks_like_domain(token):
+            return token
+    return None
+
+
+def probe_scheme(host, timeout=5):
+    """A bare domain (no http/https in the prompt) defaults to https, same as a modern browser address
+    bar. Probed first rather than assumed, so a plain-HTTP-only site still works: any HTTP response
+    (even an error status) counts as 'this scheme connects'; only a hard connection failure falls
+    through to the other scheme. Never raises -- worst case it returns the https guess untested."""
+    for scheme in ("https", "http"):
+        try:
+            req = urllib.request.Request(f"{scheme}://{host}/", method="HEAD",
+                                         headers={"User-Agent": "Mozilla/5.0 (CTF agent)"})
+            urllib.request.urlopen(req, timeout=timeout)
+            return f"{scheme}://{host}/"
+        except urllib.error.HTTPError:
+            return f"{scheme}://{host}/"  # the server answered at all, so this scheme is the right one
+        except (urllib.error.URLError, TimeoutError, OSError):
+            continue
+    return f"https://{host}/"  # neither connected; let the model's own http_fetch surface the real error
 
 
 def pick_target(challenge_text):
     """Return the first filename-looking token in the prompt, e.g. ch15.exe or ch2/ch2.bin.
-    Skips bare IPv4 addresses (10.10.10.5), which match the same shape but are network targets, not files."""
+    Skips bare IPv4 addresses and domain-looking tokens (10.10.10.5, ehpserver.dev), which match the
+    same shape but are network/web targets, not files."""
     for m in re.finditer(r"[\w\-./]+\.[A-Za-z0-9]+", challenge_text or ""):
-        if not _IPV4_RE.fullmatch(m.group(0)):
-            return m.group(0)
+        token = m.group(0)
+        if _IPV4_RE.fullmatch(token) or _looks_like_domain(token):
+            continue
+        return token
     return None
 
 
@@ -558,7 +615,8 @@ _FOLLOW_OFF_RE = re.compile(
     r"(don'?t|do\s+not|never|no)\s+follow\w*\s+(the\s+)?redirect|stay\s+on\s+(that|this|the)\s+(site|host)|that\s+site\s+only", re.I)
 
 
-_URL_TOOLS = ("http_fetch", "http_download", "cypress_inspect", "cloak_check", "sample_page")
+_URL_TOOLS = ("http_fetch", "http_download", "cypress_inspect", "cloak_check", "sample_page",
+             "security_headers", "tech_fingerprint", "ffuf_scan")
 
 
 def _call_url(call):
@@ -694,6 +752,12 @@ def run_call(call):
         return stegseek_crack(args["name"], args.get("wordlist"), args.get("mode", "wordlist"))
     if name == "john_crack":
         return john_crack(args["hash_or_file"], args.get("fmt", "auto"), args.get("wordlist"), args.get("is_file", False))
+    if name == "security_headers":
+        return security_headers(args.get("url"))
+    if name == "tls_info":
+        return tls_info(args.get("host"), args.get("port", 443))
+    if name == "tech_fingerprint":
+        return tech_fingerprint(args.get("url"))
     if name == "nmap_scan":
         return nmap_scan(args["host"], args.get("mode", "quick"), args.get("ports"))
     if name == "ffuf_scan":
@@ -782,6 +846,11 @@ def _solve(challenge_text):
     TARGET = pick_target(challenge_text)
     CHALLENGE_TEXT = challenge_text
     web_url = find_web_url(challenge_text)
+    if not web_url:
+        bare = find_bare_domain(challenge_text)
+        if bare:
+            web_url = probe_scheme(bare)
+            print(f"[web target] no scheme given for {bare}; probed and using {web_url.split('://')[0]}")
     WEB_ONLY = bool(web_url) and not wants_files(challenge_text)
     mode_match = _MODE_RE.search(challenge_text)
     mode = mode_match.group(1).lower() if mode_match else None  # set by the GUI mode buttons

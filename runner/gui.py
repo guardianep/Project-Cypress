@@ -77,17 +77,19 @@ MODE_INFO = [
       "try_steghide, decompile_java (hidden only if the prompt is a URL and doesn't also ask for files)",
       "Built-in helpers: read_range, grep_files, file_hashes, checksec, notes, decode, hash_identify, rsa_solve",
       "Kali programs: pcap, memory, disk, r2_run, gdb_static, stegseek_crack, john_crack",
-      "Web (if the prompt has a URL): http_fetch, http_download, cypress_inspect, cloak_check, sample_page "
-      "-- follows redirects to new hosts by default",
-      "Network (if the prompt names a host, e.g. a URL or 'nc host port'): nmap_scan, ffuf_scan -- ONLY "
-      "against that one host; refuses anything else, including localhost/this machine",
+      "Web (if the prompt has a URL): http_fetch, http_download, cypress_inspect, cloak_check, sample_page, "
+      "security_headers, tls_info, tech_fingerprint -- follows redirects to new hosts by default",
+      "Network (if the prompt names a host, e.g. a URL or a bare domain, or 'nc host port'): nmap_scan, "
+      "ffuf_scan -- ONLY against that one host; refuses anything else, including localhost/this machine",
       "Caldera/Sliver lab tools (if configured) -- read-only status, or request-only for anything that "
       "changes server state"]),
     ("Passive recon (recon)",
      "No flag hunt. Investigates ONE website and ends by calling report_findings with an IOC table the "
      "tool builds from what was actually fetched (hosts, lookalikes, downloads, redirects, Cloudflare "
      "tokens, a user-agent cloak check run automatically before the model starts).",
-     ["Web only: http_fetch, http_download, cypress_inspect, cloak_check, sample_page",
+     ["Web only: http_fetch, http_download, cypress_inspect, cloak_check, sample_page, security_headers, "
+      "tls_info, tech_fingerprint -- all of these are passive (a normal page load and a normal TLS "
+      "handshake, nothing an ordinary visitor's browser wouldn't also do)",
       "Stays on the one host named in the prompt; does NOT follow redirects to other hosts unless the "
       "prompt says so",
       "No path guessing, no forms, no logins, no nmap_scan/ffuf_scan, no Caldera/Sliver -- this mode is for "

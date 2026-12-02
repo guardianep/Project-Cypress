@@ -3,10 +3,13 @@
 http_fetch      raw HTTP request (headers, cookies, POST bodies), response paged by offset
 cypress_inspect real browser via Cypress: renders JS, clicks, types, evals, dumps DOM/cookies/storage/console
 """
+import datetime
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import urllib.error
 import urllib.parse
@@ -496,3 +499,148 @@ def cypress_inspect(url, actions=None):
         log = (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
         return f"cypress produced no result (exit {proc.returncode}):\n{log[-1500:]}"
     return _summarize(json.loads(out_file.read_text(encoding="utf-8")))
+
+
+# ------------------------------------------------------------------ passive pentest checks
+# Read-only: a normal GET/HEAD and a normal TLS handshake, same as any browser visiting the site.
+# Available in every mode, including recon/blue/red -- unlike nmap_scan/ffuf_scan these never probe
+# anything the server wasn't already going to answer for an ordinary visitor.
+
+SECURITY_HEADERS = {
+    "strict-transport-security": "HSTS: tells browsers to only ever use HTTPS for this site. Missing lets an attacker downgrade a visitor to plain HTTP.",
+    "content-security-policy": "CSP: restricts which scripts/styles/frames the page may load. Missing makes stored/reflected XSS far more dangerous.",
+    "x-frame-options": "Clickjacking protection: stops the page being embedded in another site's <iframe>. (CSP's frame-ancestors supersedes this if present.)",
+    "x-content-type-options": "Should be 'nosniff'. Missing lets some browsers guess a file's type and execute it as something more dangerous than intended.",
+    "referrer-policy": "Controls how much of this site's URL is leaked to other sites via the Referer header when a visitor clicks a link away.",
+    "permissions-policy": "Restricts which browser features (camera, geolocation, etc.) the page may use.",
+    "cross-origin-opener-policy": "Isolates this page's window from cross-origin popups/tabs (helps against some side-channel and tabnabbing attacks).",
+}
+
+
+def security_headers(url=None):
+    """Check a page's response for common security headers (HSTS, CSP, X-Frame-Options, etc.) and for
+    Secure/HttpOnly/SameSite flags on any cookies it sets. Passive: one normal GET, same as a browser."""
+    try:
+        full = _resolve(url or (_scope[2] if _scope else ""))
+    except ValueError as e:
+        return f"refused: {e}"
+    req = urllib.request.Request(full, method="GET", headers=_default_headers())
+    try:
+        resp = urllib.request.build_opener(_ScopedRedirects).open(req, timeout=20)
+    except urllib.error.HTTPError as e:
+        resp = e
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        return f"request failed: {e}"
+    present, missing = [], []
+    for h, note in SECURITY_HEADERS.items():
+        v = resp.headers.get(h)
+        (present if v else missing).append(f"{h}: {v}" if v else f"{h} -- MISSING. {note}")
+    cookie_lines = []
+    for raw in resp.headers.get_all("Set-Cookie") or []:
+        name = raw.split("=", 1)[0].strip()
+        flags = [f for f in ("Secure", "HttpOnly", "SameSite") if f.lower() in raw.lower()]
+        gaps = [f for f in ("Secure", "HttpOnly", "SameSite") if f not in flags]
+        cookie_lines.append(f"{name}: has {', '.join(flags) or '(none)'}"
+                            + (f"; missing {', '.join(gaps)}" if gaps else ""))
+    out = [f"security headers for {full} (HTTP {getattr(resp, 'status', None) or resp.getcode()})", ""]
+    out += ["-- present --"] + (present or ["(none)"])
+    out += ["", "-- missing --"] + (missing or ["(none -- all checked headers present)"])
+    out += ["", "-- cookies --"] + (cookie_lines or ["(no Set-Cookie on this response)"])
+    return "\n".join(out)
+
+
+def tls_info(host=None, port=443):
+    """Check the site's TLS: protocol version, cipher, and certificate subject/issuer/expiry. A normal
+    TLS handshake and certificate validation, same as a browser connecting -- nothing is sent beyond
+    the standard TLS ClientHello. Only the in-scope host (or the main target's host) is allowed."""
+    host = (host or (_scope[0] if _scope else "")).strip().lower()
+    try:
+        port = int(port or 443)
+    except (TypeError, ValueError):
+        return "port must be a number"
+    if not host:
+        return "no host given and no web target set for this run"
+    if not host_in_scope(host):
+        allowed = ", ".join(sorted(allowed_hostnames())) or "(none set)"
+        return f"refused: {host} is not in scope for this run. In scope: {allowed}"
+    ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((host, port), timeout=10) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                version = tls.version()
+                cipher = tls.cipher()
+                cert = tls.getpeercert()
+    except ssl.SSLCertVerificationError as e:
+        return f"TLS handshake reached {host}:{port} but certificate verification FAILED: {e}"
+    except (socket.timeout, TimeoutError):
+        return f"connection to {host}:{port} timed out"
+    except (socket.gaierror, ConnectionRefusedError, OSError) as e:
+        return f"could not connect to {host}:{port}: {e}"
+    subject = dict(x[0] for x in cert.get("subject", []))
+    issuer = dict(x[0] for x in cert.get("issuer", []))
+    not_after = cert.get("notAfter")
+    days_left = None
+    if not_after:
+        try:
+            expiry = datetime.datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+            days_left = (expiry - datetime.datetime.now(datetime.timezone.utc)).days
+        except ValueError:
+            pass
+    sans = [v for k, v in cert.get("subjectAltName", []) if k == "DNS"]
+    lines = [
+        f"TLS for {host}:{port}",
+        f"protocol: {version}",
+        f"cipher: {cipher[0] if cipher else 'unknown'}",
+        f"certificate subject: {subject.get('commonName', '(none)')}",
+        f"certificate issuer: {issuer.get('organizationName', issuer.get('commonName', '(unknown)'))}",
+        f"valid until: {not_after}" + (f" ({days_left} days left)" if days_left is not None else ""),
+        f"subject alt names: {', '.join(sans) or '(none)'}",
+        "certificate verification: PASSED (chain and hostname both check out)",
+    ]
+    if days_left is not None and days_left < 30:
+        lines.append(f"WARNING: certificate expires in {days_left} days")
+    return "\n".join(lines)
+
+
+_GENERATOR_RE = re.compile(r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']([^"\']+)', re.I)
+_TECH_SIGNATURES = [
+    # (substring found in HTML/headers/cookies, what it suggests)
+    ("wp-content", "WordPress"), ("wp-includes", "WordPress"), ("x-pingback", "WordPress"),
+    ("laravel_session", "Laravel (PHP)"), ("csrftoken", "Django (Python)"), ("django", "Django (Python)"),
+    ("phpsessid", "PHP"), ("jsessionid", "Java (Servlet/JSP)"), ("asp.net_sessionid", "ASP.NET"),
+    ("x-aspnet-version", "ASP.NET"), ("x-drupal-cache", "Drupal"), ("shopify", "Shopify"),
+    ("cf-ray", "behind Cloudflare"), ("__next_data__", "Next.js"), ("_app-", "React (bundled app)"),
+    ("ng-version", "Angular"), ("data-react", "React"), ("vue", "Vue.js"), ("/_nuxt/", "Nuxt.js"),
+]
+
+
+def tech_fingerprint(url=None):
+    """Guess the site's stack from a single normal GET: Server/X-Powered-By headers, a <meta
+    generator> tag, cookie names, and common framework markers in the HTML. Passive and best-effort --
+    this is pattern matching on a public response, not a definitive identification."""
+    try:
+        full = _resolve(url or (_scope[2] if _scope else ""))
+    except ValueError as e:
+        return f"refused: {e}"
+    req = urllib.request.Request(full, method="GET", headers=_default_headers())
+    try:
+        resp = urllib.request.build_opener(_ScopedRedirects).open(req, timeout=20)
+    except urllib.error.HTTPError as e:
+        resp = e
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        return f"request failed: {e}"
+    body = resp.read(MAX_BODY_READ).decode("utf-8", errors="replace")
+    low = body.lower()
+    cookie_names = [c.split("=", 1)[0].strip() for c in (resp.headers.get_all("Set-Cookie") or [])]
+    hay = low + " " + " ".join(cookie_names).lower() + " " + str(resp.headers).lower()
+    hits = sorted({label for needle, label in _TECH_SIGNATURES if needle in hay})
+    gen = _GENERATOR_RE.search(body)
+    lines = [f"tech fingerprint for {full}"]
+    lines.append(f"Server header: {resp.headers.get('Server', '(not sent)')}")
+    lines.append(f"X-Powered-By: {resp.headers.get('X-Powered-By', '(not sent)')}")
+    if gen:
+        lines.append(f"meta generator: {gen.group(1)}")
+    lines.append("markers found: " + (", ".join(hits) if hits else "(none of the common markers matched)"))
+    lines.append("cookies set: " + (", ".join(cookie_names) if cookie_names else "(none)"))
+    lines.append("note: pattern matching on one page, not exhaustive or certain.")
+    return "\n".join(lines)
