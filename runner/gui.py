@@ -104,57 +104,51 @@ MODE_INFO = [
 ]
 
 
-class Tooltip:
-    """A small borderless popup that appears near a widget on hover and follows the widget's lifetime.
-    Used for the mode info (i) icon; general-purpose enough for any other hover help later."""
+class InfoWindow(tk.Toplevel):
+    """A real window that opens on click and stays open until the user closes it -- unlike a hover
+    tooltip, it doesn't vanish the moment the mouse moves. Scrolls if the content is tall. Reusable for
+    any other "click for details" popup later."""
 
-    def __init__(self, widget, build_body):
-        self.widget = widget
-        self.build_body = build_body  # called with the popup Frame to fill in; lets each use differ
-        self.win = None
-        widget.bind("<Enter>", self.show)
-        widget.bind("<Leave>", self.hide)
-        widget.bind("<Button-1>", self.toggle)  # also works with a tap/click, not just hover
+    def __init__(self, parent, title, build_body):
+        super().__init__(parent)
+        self.title(title)
+        self.configure(bg=BG)
+        self.geometry("480x560")
+        self.minsize(360, 300)
+        self.transient(parent)
 
-    def show(self, _event=None):
-        if self.win is not None:
-            return
-        x = self.widget.winfo_rootx()
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
-        self.win = tk.Toplevel(self.widget)
-        self.win.wm_overrideredirect(True)
-        self.win.wm_geometry(f"+{x}+{y}")
-        self.win.configure(bg=BORDER)
-        body = tk.Frame(self.win, bg=PANEL, padx=1, pady=1)
-        body.pack(padx=1, pady=1)  # 1px BORDER-coloured frame behind it reads as a thin outline
-        inner = tk.Frame(body, bg=PANEL, padx=14, pady=12)
-        inner.pack()
-        self.build_body(inner)
-        self.win.bind("<Leave>", self.hide)
+        make_button(self, "Close", self.destroy, primary=True).pack(side="bottom", pady=(0, 14))
 
-    def hide(self, _event=None):
-        if self.win is not None:
-            self.win.destroy()
-            self.win = None
+        canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        scroll = tk.Scrollbar(self, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=BG, padx=18, pady=14)
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(window, width=e.width))
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        self.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>") if e.widget is self else None)
 
-    def toggle(self, _event=None):
-        self.hide() if self.win is not None else self.show()
+        build_body(body)
+        self.focus_set()
 
 
 def _build_mode_info_body(parent):
-    tk.Label(parent, text="What each mode does", bg=PANEL, fg=TEXT,
-            font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(0, 8))
+    tk.Label(parent, text="What each mode does", bg=BG, fg=TEXT,
+            font=("Segoe UI Semibold", 12)).pack(anchor="w", pady=(0, 10))
     for title, summary, tools in MODE_INFO:
-        tk.Label(parent, text=title, bg=PANEL, fg=ACCENT, font=("Segoe UI Semibold", 10),
-                anchor="w", justify="left").pack(anchor="w", pady=(6, 1))
-        tk.Label(parent, text=summary, bg=PANEL, fg=TEXT, font=UI_FONT, anchor="w", justify="left",
+        tk.Label(parent, text=title, bg=BG, fg=ACCENT, font=("Segoe UI Semibold", 10),
+                anchor="w", justify="left").pack(anchor="w", pady=(10, 2))
+        tk.Label(parent, text=summary, bg=BG, fg=TEXT, font=UI_FONT, anchor="w", justify="left",
                 wraplength=420).pack(anchor="w")
         for line in tools:
-            tk.Label(parent, text="• " + line, bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
-                    justify="left", wraplength=400).pack(anchor="w", padx=(10, 0))
+            tk.Label(parent, text="• " + line, bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                    justify="left", wraplength=400).pack(anchor="w", padx=(10, 0), pady=(3, 0))
     tk.Label(parent, text="Every tool can be turned off per-mode-group in Settings. Nothing here ever "
-                         "runs a challenge binary.", bg=PANEL, fg=MUTED, font=("Segoe UI", 9, "italic"),
-            anchor="w", justify="left", wraplength=420).pack(anchor="w", pady=(10, 0))
+                         "runs a challenge binary.", bg=BG, fg=MUTED, font=("Segoe UI", 9, "italic"),
+            anchor="w", justify="left", wraplength=420).pack(anchor="w", pady=(14, 0))
 # Leading tags the GUI puts on the prompt: [mode: x], [follow: on|off], [files: on]. agent.py reads them.
 TAGS_RE = re.compile(r"^(\[(?:mode|follow|files):\s*\w+\]\s*)+")
 
@@ -317,7 +311,7 @@ class AgentGUI(BaseTk):
         info_icon = tk.Label(mode_header, text="ⓘ", bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"),
                              cursor="hand2")
         info_icon.pack(side="left", padx=(6, 0))
-        Tooltip(info_icon, _build_mode_info_body)
+        info_icon.bind("<Button-1>", lambda e: InfoWindow(self, "Mode info", _build_mode_info_body))
         modes = tk.Frame(outer, bg=BG)
         modes.pack(fill="x")
         self.mode = tk.StringVar(value=self.cfg.get("default_mode", "ctf"))
