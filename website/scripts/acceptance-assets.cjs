@@ -26,11 +26,11 @@ async function main() {
   console.log(JSON.stringify(summary, null, 2));
   if (process.env.GITHUB_EVENT_NAME === 'issues') {
     const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
-    if (process.env.GITHUB_REPOSITORY !== 'josiahdavegilbert-alt/cypress-lab-cloud' || event.sender?.login !== 'josiahdavegilbert-alt' || event.issue?.user?.login !== 'josiahdavegilbert-alt' || event.issue?.title !== '[Cypress] Run acceptance') throw new Error('Unauthorized report target');
+    if (process.env.GITHUB_REPOSITORY !== 'josiahdavegilbert-alt/The-Grand-Combination-' || event.sender?.login !== 'josiahdavegilbert-alt' || event.issue?.user?.login !== 'josiahdavegilbert-alt' || event.issue?.title !== '[Cypress] Run acceptance') throw new Error('Unauthorized report target');
     const encoded = zlib.gzipSync(lock).toString('base64');
     const exportText = trackedLock ? 'Lockfile already tracked; no export needed.' : encoded.length <= 40000 ? ['Generated lockfile for review only (gzip + base64):', '```text', encoded, '```'].join('\n') : 'Lockfile export exceeds comment limit; retrieve the lockfile from the artifact.';
     const body = ['Acceptance asset report', '```json', JSON.stringify(summary, null, 2), '```', '', exportText].join('\n');
-    const response = await fetch(`https://api.github.com/repos/josiahdavegilbert-alt/cypress-lab-cloud/issues/${event.issue.number}/comments`, { method: 'POST', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' }, body: JSON.stringify({ body }) });
+    const response = await fetch(`https://api.github.com/repos/josiahdavegilbert-alt/The-Grand-Combination-/issues/${event.issue.number}/comments`, { method: 'POST', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' }, body: JSON.stringify({ body }) });
     if (!response.ok) throw new Error(`Asset report HTTP ${response.status}`);
   }
   if (!verified) process.exitCode = 1;

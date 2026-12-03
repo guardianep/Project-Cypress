@@ -2,6 +2,10 @@
   "name": "cypress-lab-cloud",
   "version": "1.0.0",
   "private": true,
-  "scripts": { "test:e2e": "cypress run --browser chrome" },
-  "devDependencies": { "cypress": "16.2.0" }
+  "scripts": {
+    "test:e2e": "cypress run --browser chrome"
+  },
+  "devDependencies": {
+    "cypress": "16.5.0"
+  }
 }

@@ -2,7 +2,7 @@ name: Cypress Cloud recording
 
 on:
   push:
-    branches: [feat/cypress-cloud-recording]
+    branches: [feat/cypress-cloud-recording, feat/cypress-16-5]
   workflow_dispatch:
 
 permissions:
