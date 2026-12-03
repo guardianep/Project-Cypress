@@ -3,7 +3,7 @@ const fs = require('node:fs');
   const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
   if (event.sender?.login !== 'josiahdavegilbert-alt' || event.issue?.user?.login !== 'josiahdavegilbert-alt' || event.issue?.title !== '[Cypress] Run smoke') throw new Error('Request not authorized');
   const repository = process.env.GITHUB_REPOSITORY;
-  if (repository !== 'josiahdavegilbert-alt/cypress-lab-cloud') throw new Error('Unexpected repository');
+  if (repository !== 'josiahdavegilbert-alt/The-Grand-Combination-') throw new Error('Unexpected repository');
   const url = `${process.env.GITHUB_SERVER_URL}/${repository}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   const body = ['Cypress cloud smoke report', '', `Run: ${url}`, `Attempt: ${process.env.GITHUB_RUN_ATTEMPT}`, `Commit checked out: ${require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()}`, `Dependency installation: ${process.env.INSTALL_OUTCOME}`, `Chrome smoke test step: ${process.env.TEST_OUTCOME}`, '', 'Only success of the test step confirms this run passed. A missing report, failure, or skipped step is not a passing test. Detailed logs are available at the run URL.'].join('\n');
   const response = await fetch(`https://api.github.com/repos/${repository}/issues/${event.issue.number}/comments`, {

@@ -4,11 +4,11 @@ const { execFileSync } = require('node:child_process');
 const OUTPUT = path.join(process.cwd(), 'acceptance-result.json');
 async function report() {
   const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
-  if (process.env.GITHUB_REPOSITORY !== 'josiahdavegilbert-alt/cypress-lab-cloud' || event.sender?.login !== 'josiahdavegilbert-alt' || event.issue?.user?.login !== 'josiahdavegilbert-alt' || event.issue?.title !== '[Cypress] Run acceptance') throw new Error('Unauthorized report target');
+  if (process.env.GITHUB_REPOSITORY !== 'josiahdavegilbert-alt/The-Grand-Combination-' || event.sender?.login !== 'josiahdavegilbert-alt' || event.issue?.user?.login !== 'josiahdavegilbert-alt' || event.issue?.title !== '[Cypress] Run acceptance') throw new Error('Unauthorized report target');
   const result = fs.existsSync(OUTPUT) ? JSON.parse(fs.readFileSync(OUTPUT, 'utf8')) : { verified: false, error: 'No acceptance result file; inspect run logs.' };
   const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   const body = ['Cypress acceptance report', `Run: ${run}`, `Attempt: ${process.env.GITHUB_RUN_ATTEMPT}`, `Install step: ${process.env.INSTALL_OUTCOME}`, `Validation step: ${process.env.VALIDATION_OUTCOME}`, '', 'Controlled fixture only. One deliberate test failure is expected; verified=true requires exactly two passing tests, that specific failure, screenshot evidence and the real API exchange.', '', '```json', JSON.stringify(result, null, 2).slice(0, 18000), '```'].join('\n');
-  const response = await fetch(`https://api.github.com/repos/josiahdavegilbert-alt/cypress-lab-cloud/issues/${event.issue.number}/comments`, { method: 'POST', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' }, body: JSON.stringify({ body }) });
+  const response = await fetch(`https://api.github.com/repos/josiahdavegilbert-alt/The-Grand-Combination-/issues/${event.issue.number}/comments`, { method: 'POST', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' }, body: JSON.stringify({ body }) });
   if (!response.ok) throw new Error(`Report HTTP ${response.status}`);
   console.log('Acceptance report posted.');
 }
