@@ -4,8 +4,6 @@ name: CTF lifecycle recon
 # --confirm decision and are intentionally never run in CI.
 on:
   workflow_dispatch:
-  push:
-    branches: [feat/ctf-lifecycle]
     inputs:
       url:
         description: 'Authorized challenge site URL (scope lock)'
@@ -13,6 +11,8 @@ on:
       note:
         description: 'Note, e.g. competition name'
         required: false
+  push:
+    branches: [feat/ctf-lifecycle]
 
 permissions:
   contents: read
