@@ -248,31 +248,58 @@ def cmd_analyze(args):
     print("\nrun a proposal with: exploit --technique <id> --file <name> --confirm")
 
 
-def cmd_exploit(args):
-    state = load_state()
-    if not args.confirm:
-        die("the exploit stage requires --confirm for the specific technique and file")
-    if args.technique not in techniques.APPLIERS:
-        die(f"unknown technique {args.technique}; library: {', '.join(techniques.APPLIERS)}")
-    path = FILES_DIR / args.file
+def _apply_technique(state, technique_id, filename):
+    if technique_id not in techniques.APPLIERS:
+        die(f"unknown technique {technique_id}; library: {', '.join(techniques.APPLIERS)}")
+    path = FILES_DIR / filename
     if not path.exists():
-        die(f"{args.file} was not collected")
+        die(f"{filename} was not collected")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    run_dir = OUT_DIR / f"{args.technique}-{path.stem}"
+    run_dir = OUT_DIR / f"{technique_id}-{path.stem}"
     run_dir.mkdir(exist_ok=True)
-    result = techniques.APPLIERS[args.technique](path, run_dir)
-    entry = {"file": args.file, "technique": args.technique,
+    result = techniques.APPLIERS[technique_id](path, run_dir)
+    entry = {"file": filename, "technique": technique_id,
              "candidates": result["candidates"], "notes": result["notes"], "artifacts": str(run_dir)}
     state["confirmed"].append(entry)
     save_state(state)
     ledger({"stage": "exploit", **entry})
-    print(f"technique {args.technique} applied to {args.file}:")
+    print(f"technique {technique_id} applied to {filename}:")
     for note in result["notes"]:
         print(f"  - {note}")
     for cand in result["candidates"]:
         print(f"  candidate: {cand}")
     if result["candidates"]:
         print("verify with: verify --flag '<candidate>' --page <challenge-page-path>")
+    return entry
+
+
+def cmd_exploit(args):
+    state = load_state()
+    if not args.confirm:
+        die("the exploit stage requires --confirm for the specific technique and file")
+    _apply_technique(state, args.technique, args.file)
+
+
+def cmd_run(args):
+    """Semi-automatic: read-only stages chain, then each proposed technique
+    waits for an explicit interactive yes before it runs."""
+    if not STATE.exists() and not args.url:
+        die("no scope set; pass --url for the authorized challenge site")
+    if not STATE.exists():
+        cmd_scope(argparse.Namespace(url=args.url, note=args.note))
+    for fn in (cmd_recon, cmd_collect, cmd_triage, cmd_analyze):
+        fn(argparse.Namespace())
+    state = load_state()
+    for prop in state.get("proposals", []):
+        try:
+            answer = input(f"apply {prop['technique']} to {prop['file']}? [y/N] ").strip().lower()
+        except EOFError:
+            answer = "n"
+        if answer in ("y", "yes"):
+            _apply_technique(load_state(), prop["technique"], prop["file"])
+        else:
+            print(f"skipped {prop['technique']} on {prop['file']}")
+    print("\nnext: verify --flag '<candidate>' --page <challenge-page-path>, then report")
 
 
 def cmd_verify(args):
@@ -328,6 +355,11 @@ def cmd_report(args):
 def main():
     parser = argparse.ArgumentParser(description="Authorized CTF lifecycle runner")
     sub = parser.add_subparsers(dest="stage", required=True)
+
+    p = sub.add_parser("run", help="semi-automatic: read-only stages chain, techniques need interactive approval")
+    p.add_argument("--url", required=False, help="authorized challenge URL (if scope not yet set)")
+    p.add_argument("--note", help="e.g. competition name")
+    p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("scope", help="lock the run to one authorized origin")
     p.add_argument("--url", required=True)
