@@ -24,3 +24,7 @@ runner/c2_requests.json
 /CTF Agent.exe
 # Personal GUI settings
 runner/settings.json
+
+# Auto-generated per-run reports (every run writes one, solved or not).
+# Promote a specific one to writeups/ by hand when a challenge is actually solved.
+writeups/runs/
