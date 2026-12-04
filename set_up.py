@@ -37,8 +37,13 @@ LINUX_TOOLS = {
     "file": "file", "strings": "binutils", "objdump": "binutils", "readelf": "binutils",
     "binwalk": "binwalk", "steghide": "steghide", "foremost": "foremost", "pngcheck": "pngcheck",
     "xxd": "xxd", "fcrackzip": "fcrackzip", "unzip": "unzip", "jadx": "jadx",
+    # Added for pcap/memory/disk/r2_run/gdb_static/stegseek_crack/john_crack (runner/linux_tools.py)
+    "tshark": "tshark", "capinfos": "tshark", "fls": "sleuthkit", "mmls": "sleuthkit",
+    "icat": "sleuthkit", "istat": "sleuthkit", "fsstat": "sleuthkit", "r2": "radare2", "gdb": "gdb",
+    "stegseek": "stegseek", "john": "john", "zip2john": "john", "rar2john": "john",
 }
 GEM_TOOLS = {"zsteg": "zsteg"}  # Ruby gems; need ruby and a compiler
+PIP_TOOLS = {"vol": "volatility3", "vol3": "volatility3"}  # installed with pipx/pip, not apt
 RESULTS = []  # (status, name, detail)
 
 
@@ -249,14 +254,19 @@ def _missing_linux_tools(args):
     """Return the list of missing tool names, or None if the Linux side cannot be reached."""
     names = list(LINUX_TOOLS) + list(GEM_TOOLS) + ["exiftool"] * (not IS_WINDOWS)
     script = "for t in " + " ".join(names) + "; do command -v $t >/dev/null 2>&1 || echo $t; done"
+    # Volatility 3 provides "vol" or "vol3" depending on version; missing only if neither exists.
+    vol_script = "command -v vol >/dev/null 2>&1 || command -v vol3 >/dev/null 2>&1 || echo vol"
     if IS_WINDOWS:
         code, out = run(["wsl", "-d", WSL_DISTRO, "--", "bash", "-lc", script], args, timeout=120, show=False)
         if code != 0:
             return None
+        _, vol_out = run(["wsl", "-d", WSL_DISTRO, "--", "bash", "-lc", vol_script], args, timeout=30, show=False)
     else:
         missing = [t for t in names if not shutil.which(t)]
-        return missing
-    return [l.strip() for l in out.splitlines() if l.strip() in names]
+        vol_out = "" if shutil.which("vol") or shutil.which("vol3") else "vol"
+        return missing + (["vol"] if vol_out else [])
+    missing = [l.strip() for l in out.splitlines() if l.strip() in names]
+    return missing + (["vol"] if "vol" in vol_out else [])
 
 
 def setup_linux_tools(args):
@@ -278,16 +288,32 @@ def setup_linux_tools(args):
         return
     apt = sorted({LINUX_TOOLS[t] for t in missing if t in LINUX_TOOLS})
     gems = [GEM_TOOLS[t] for t in missing if t in GEM_TOOLS]
+    want_vol = "vol" in missing
     if "exiftool" in missing:
         apt.append("libimage-exiftool-perl")
     record("WARN", "Kali tools", "missing: " + ", ".join(missing))
-    if not (args.install_kali_tools or ask(f"Install the missing tools in Kali with apt ({' '.join(apt)})?", args)):
-        record("TODO", "Kali tools", "rerun with --install-kali-tools, or in Kali: sudo apt update && sudo apt install -y " + " ".join(apt)
-               + (f" ruby ruby-dev build-essential && sudo gem install {' '.join(gems)}" if gems else ""))
+    plan = apt + (["volatility3 (pip)"] if want_vol else [])
+    if not (args.install_kali_tools or ask(f"Install the missing tools in Kali ({' '.join(plan)})?", args)):
+        steps = []
+        if apt:
+            steps.append("sudo apt update && sudo apt install -y " + " ".join(apt))
+        if gems:
+            steps.append(f"sudo apt install -y ruby ruby-dev build-essential && sudo gem install {' '.join(gems)}")
+        if want_vol:
+            steps.append("pipx install volatility3 (or: pip install --break-system-packages volatility3)")
+        record("TODO", "Kali tools", "rerun with --install-kali-tools, or in Kali: " + "  &&  ".join(steps))
         return
-    script = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y " + " ".join(apt)
+    parts = []
+    if apt:
+        parts.append("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y " + " ".join(apt))
     if gems:
-        script += " ruby ruby-dev build-essential && gem install --no-document " + " ".join(gems)
+        parts.append("DEBIAN_FRONTEND=noninteractive apt-get install -y ruby ruby-dev build-essential "
+                     "&& gem install --no-document " + " ".join(gems))
+    if want_vol:
+        # pipx keeps it out of the system Python; fall back to pip --break-system-packages if pipx is missing.
+        parts.append("(command -v pipx || apt-get install -y pipx) && "
+                     "(pipx install volatility3 || pip install --break-system-packages --quiet volatility3)")
+    script = " && ".join(parts) if parts else "true"
     cmd = (["wsl", "-d", WSL_DISTRO, "-u", "root", "--", "bash", "-lc", script] if IS_WINDOWS
            else ["sudo", "bash", "-lc", script])
     code, out = run(cmd, args, timeout=1800)

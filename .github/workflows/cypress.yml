@@ -11,9 +11,9 @@ concurrency:
 jobs:
   smoke:
     if: >-
-      github.actor == 'guardianep' &&
+      (github.actor == 'guardianep' || github.actor == 'josiahdavegilbert-alt') &&
       (github.event_name == 'workflow_dispatch' ||
-      (github.event.issue.user.login == 'guardianep' &&
+      ((github.event.issue.user.login == 'guardianep' || github.event.issue.user.login == 'josiahdavegilbert-alt') &&
        github.event.issue.title == '[Cypress] Run smoke'))
     runs-on: ubuntu-24.04
     defaults:
