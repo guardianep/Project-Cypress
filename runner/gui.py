@@ -61,17 +61,119 @@ WEB_PROMPTS = {
     "recon": "Passive recon of {url}. Collect indicators (hosts, redirects, scripts, server stack) and report them.",
     "blue": "Blue team analysis of {url}. Collect indicators and write the findings for a defender.",
     "red": "Analyse how {url} is built and what it is designed to do, from fetched evidence only.",
+    "pentest": "Active pentest of {url}, which I own or am explicitly authorized to test. Use every available "
+              "tool, including nmap_scan and ffuf_scan, and report the findings with severity and remediation.",
 }
 
 
-MODES = [("CTF flag hunt", "ctf"), ("Passive recon", "recon"), ("Blue team", "blue"), ("Red team (analysis)", "red")]
+MODES = [("CTF flag hunt", "ctf"), ("Passive recon", "recon"), ("Blue team", "blue"), ("Red team (analysis)", "red"),
+         ("Pentest (own target)", "pentest")]
+
+# What each mode button actually does. Kept here (not derived from agent.py at runtime) so opening the
+# window never depends on agent.py's own imports (config.py, which requires an OmniRoute key to be set).
+# If a mode's behavior in agent.py changes, update this text to match -- it's the one thing in this file
+# that can silently drift out of sync with reality, since nothing enforces it.
+MODE_INFO = [
+    ("CTF flag hunt (ctf)",
+     "Looks for a flag. Ends when the model calls report_flag, or the step limit is hit.",
+     ["Files: list_files, read_file, run_tool, crack_zip, extract_zip/extract_plain_zip, extract_steghide, "
+      "try_steghide, decompile_java (hidden only if the prompt is a URL and doesn't also ask for files)",
+      "Built-in helpers: read_range, grep_files, file_hashes, checksec, notes, decode, hash_identify, rsa_solve",
+      "Kali programs: pcap, memory, disk, r2_run, gdb_static, stegseek_crack, john_crack",
+      "Web (if the prompt has a URL): http_fetch, http_download, cypress_inspect, cloak_check, sample_page, "
+      "security_headers, tls_info, tech_fingerprint -- follows redirects to new hosts by default",
+      "Network (if the prompt names a host, e.g. a URL or a bare domain, or 'nc host port'): nmap_scan, "
+      "ffuf_scan -- ONLY against that one host; refuses anything else, including localhost/this machine",
+      "Caldera/Sliver lab tools (if configured) -- read-only status, or request-only for anything that "
+      "changes server state"]),
+    ("Passive recon (recon)",
+     "No flag hunt. Investigates ONE website and ends by calling report_findings with an IOC table the "
+     "tool builds from what was actually fetched (hosts, lookalikes, downloads, redirects, Cloudflare "
+     "tokens, a user-agent cloak check run automatically before the model starts).",
+     ["Web only: http_fetch, http_download, cypress_inspect, cloak_check, sample_page, security_headers, "
+      "tls_info, tech_fingerprint -- all of these are passive (a normal page load and a normal TLS "
+      "handshake, nothing an ordinary visitor's browser wouldn't also do)",
+      "Stays on the one host named in the prompt; does NOT follow redirects to other hosts unless the "
+      "prompt says so",
+      "No path guessing, no forms, no logins, no nmap_scan/ffuf_scan, no Caldera/Sliver -- this mode is for "
+      "a site you do NOT control, so it only reads what the site itself links, loads or redirects to"]),
+    ("Blue team (blue)",
+     "Same passive recon as above, but the findings are written for a defender: each indicator gets a "
+     "severity, a detection/blocking idea, and a next step.",
+     ["Same tool access as Passive recon -- no active techniques, same single-host lock"]),
+    ("Red team (analysis) (red)",
+     "Same passive recon as above, but the findings are written as an adversary-perspective breakdown of "
+     "how the site is built and what it targets. Still analysis of fetched evidence only.",
+     ["Same tool access as Passive recon -- no active techniques, same single-host lock",
+      "Does not exploit, probe, or reach anything the site does not itself link to"]),
+    ("Pentest, own target (pentest)",
+     "For a target YOU own or are explicitly authorized to test. No flag hunt -- actively assesses the "
+     "target and ends by calling report_findings with a structured report: each issue, its evidence, a "
+     "severity, and a remediation step. Only ever turns on from this button -- typing the word 'pentest' "
+     "into a prompt in another mode does NOT unlock these tools.",
+     ["Same full tool access as CTF flag hunt, including nmap_scan and ffuf_scan (actively probes ports "
+      "and hidden paths) -- the difference from CTF mode is what it does with that access and how it "
+      "reports, not which tools it can call",
+      "Still scope-locked to the one host named in the prompt; nmap_scan/ffuf_scan still refuse "
+      "localhost/this machine unconditionally, same as every other mode",
+      "Does not guess credentials, submit forms, or try to log in -- it enumerates and identifies "
+      "exposure, it does not attempt to break in",
+      "Follows redirects to new hosts by default, like CTF mode"]),
+]
+
+
+class InfoWindow(tk.Toplevel):
+    """A real window that opens on click and stays open until the user closes it -- unlike a hover
+    tooltip, it doesn't vanish the moment the mouse moves. Scrolls if the content is tall. Reusable for
+    any other "click for details" popup later."""
+
+    def __init__(self, parent, title, build_body):
+        super().__init__(parent)
+        self.title(title)
+        self.configure(bg=BG)
+        self.geometry("480x560")
+        self.minsize(360, 300)
+        self.transient(parent)
+
+        make_button(self, "Close", self.destroy, primary=True).pack(side="bottom", pady=(0, 14))
+
+        canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        scroll = tk.Scrollbar(self, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=BG, padx=18, pady=14)
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(window, width=e.width))
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        self.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>") if e.widget is self else None)
+
+        build_body(body)
+        self.focus_set()
+
+
+def _build_mode_info_body(parent):
+    tk.Label(parent, text="What each mode does", bg=BG, fg=TEXT,
+            font=("Segoe UI Semibold", 12)).pack(anchor="w", pady=(0, 10))
+    for title, summary, tools in MODE_INFO:
+        tk.Label(parent, text=title, bg=BG, fg=ACCENT, font=("Segoe UI Semibold", 10),
+                anchor="w", justify="left").pack(anchor="w", pady=(10, 2))
+        tk.Label(parent, text=summary, bg=BG, fg=TEXT, font=UI_FONT, anchor="w", justify="left",
+                wraplength=420).pack(anchor="w")
+        for line in tools:
+            tk.Label(parent, text="• " + line, bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                    justify="left", wraplength=400).pack(anchor="w", padx=(10, 0), pady=(3, 0))
+    tk.Label(parent, text="Every tool can be turned off per-mode-group in Settings. Nothing here ever "
+                         "runs a challenge binary.", bg=BG, fg=MUTED, font=("Segoe UI", 9, "italic"),
+            anchor="w", justify="left", wraplength=420).pack(anchor="w", pady=(14, 0))
 # Leading tags the GUI puts on the prompt: [mode: x], [follow: on|off], [files: on]. agent.py reads them.
 TAGS_RE = re.compile(r"^(\[(?:mode|follow|files):\s*\w+\]\s*)+")
 
 
 def default_follow(mode):
-    """Flag hunts follow redirects to other hosts by default; recon modes do not (matches agent.py)."""
-    return mode == "ctf"
+    """Flag hunts and pentest follow redirects to other hosts by default; recon modes do not (matches agent.py)."""
+    return mode in ("ctf", "pentest")
 
 
 def kill_tree(proc):
@@ -119,10 +221,12 @@ def make_button(parent, text, command, primary=False, **kw):
 
 
 def make_section(parent, title):
-    """A small muted heading above a group of controls."""
+    """A small muted heading above a group of controls. side='left' (not the default 'top') so a caller
+    can pack something else, like an info icon, beside it on the same row afterward."""
     wrap = tk.Frame(parent, bg=BG)
     wrap.pack(fill="x", pady=(10, 0))
-    tk.Label(wrap, text=title.upper(), bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(0, 4))
+    tk.Label(wrap, text=title.upper(), bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(
+        side="left", anchor="w", pady=(0, 4))
     return wrap
 
 
@@ -221,7 +325,11 @@ class AgentGUI(BaseTk):
         make_button(urlrow, "Use URL", self.use_url).pack(side="left")
 
         # Mode buttons: they tag the prompt as "[mode: x]", which agent.py reads.
-        make_section(outer, "Mode")
+        mode_header = make_section(outer, "Mode")
+        info_icon = tk.Label(mode_header, text="ⓘ", bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"),
+                             cursor="hand2")
+        info_icon.pack(side="left", padx=(6, 0))
+        info_icon.bind("<Button-1>", lambda e: InfoWindow(self, "Mode info", _build_mode_info_body))
         modes = tk.Frame(outer, bg=BG)
         modes.pack(fill="x")
         self.mode = tk.StringVar(value=self.cfg.get("default_mode", "ctf"))

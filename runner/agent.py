@@ -7,12 +7,23 @@ import urllib.request
 
 from config import OMNIROUTE_API_KEY, OMNIROUTE_BASE_URL
 from tools import (
-    crack_zip, decompile_java, extract_plain_zip, extract_steghide, extract_zip, find_flags,
-    list_files, read_file, run_tool, try_steghide,
+    CHALLENGES_DIR, crack_zip, decompile_java, extract_plain_zip, extract_steghide, extract_zip,
+    find_flags, list_files, read_file, run_tool, try_steghide,
 )
+import web_tools
 from web_tools import (
-    cloak_check, cypress_inspect, http_download, http_fetch, pin_url, sample_page, set_scope,
+    cloak_check, cypress_inspect, http_download, http_fetch, pin_url, sample_page, security_headers,
+    set_scope, tech_fingerprint, tls_info,
 )
+from analysis_tools import (
+    checksec, decode, file_hashes, grep_files, hash_identify, notes, read_range, reset_notes, rsa_solve,
+)
+# Tools that run external programs in Kali (WSL on Windows). Importing this never fails even if the
+# programs are not installed -- each tool checks for its own program and returns a short message if
+# it is missing, same as every tool in tools.py.
+from linux_tools import disk, gdb_static, john_crack, memory, pcap, r2_run, stegseek_crack
+# Active enumeration (nmap/ffuf). CTF mode only -- never offered in recon/blue/red mode. See net_tools.py.
+from net_tools import ffuf_scan, nmap_scan
 
 # Optional C2 lab tools. Only present if the operator has configured them (see
 # ADVERSARY_LAB.md); the agent gets read-only status calls directly, and can only
@@ -72,6 +83,10 @@ WEB_SYSTEM = (
 FILE_TOOLS = {
     "list_files", "read_file", "run_tool", "crack_zip", "extract_steghide", "extract_zip",
     "decompile_java", "extract_plain_zip", "try_steghide",
+    # Pure-Python helpers (analysis_tools.py)
+    "read_range", "grep_files", "file_hashes", "checksec", "notes", "decode", "hash_identify", "rsa_solve",
+    # External programs in Kali (linux_tools.py). gdb_static and r2_run never run the challenge binary.
+    "pcap", "memory", "disk", "r2_run", "gdb_static", "stegseek_crack", "john_crack",
 }
 # Phrases in the prompt that switch local files back on for a run that also has a URL.
 _FILES_OK_RE = re.compile(
@@ -106,8 +121,28 @@ RECON_SYSTEM = (
     "the page content or redirect target might vary between visits."
 )
 _RECON_RE = re.compile(r"\b(recon\w*|blue\s*team|iocs?|indicators?|osint|threat\s*intel\w*)\b", re.I)
-RECON = False  # set by _solve()
+RECON = False  # set by _solve(): True only for recon/blue/red -- passive-only, hides active/C2 tools
+FINDINGS_MODE = False  # set by _solve(): True for recon/blue/red AND pentest -- ends with report_findings,
+                       # not report_flag. RECON implies FINDINGS_MODE; pentest is FINDINGS_MODE without RECON.
 _findings_rejects = 0  # how many too-short report_findings calls were sent back this run
+
+# Pentest mode: like CTF mode's full tool access (including nmap_scan/ffuf_scan), but for a target you
+# own or are explicitly authorized to test rather than a flag to find. Only ever entered by the GUI's
+# explicit [mode: pentest] tag -- never auto-detected from free text, since it is the most permissive
+# mode and should require a deliberate choice, not an incidental keyword match.
+PENTEST_SYSTEM = (
+    "You are doing an authorized security assessment of ONE target: {url}. The person running this has "
+    "told you they own it or are explicitly authorized to test it. There is no flag. Actively assess it: "
+    "use http_fetch, cypress_inspect, security_headers, tls_info and tech_fingerprint to read what it "
+    "serves, and nmap_scan and ffuf_scan to actively probe ports and hidden paths -- unlike a passive "
+    "recon run, path discovery and active checks are exactly what this mode is for. Stay on the one host "
+    "named (nmap_scan/ffuf_scan refuse anything else, including localhost, automatically). Do not guess "
+    "at credentials, submit forms, or try to log in -- enumerate and identify exposure, don't attempt to "
+    "break into anything. Build a structured findings report: for each issue, state what it is, the "
+    "evidence for it, a severity (low/medium/high), and a concrete remediation step. The tool appends a "
+    "table of hosts, downloads, redirects and tokens it collected automatically; do not repeat those "
+    "verbatim, reference them. When you are done, call report_findings once with the full report."
+)
 
 
 def _collect_iocs():
@@ -194,7 +229,7 @@ def _classify_host(h):
 
 # The GUI mode buttons put "[mode: x]" at the start of the prompt. A mode changes the objective and
 # how findings are written up. It never adds tools, widens scope or allows path guessing.
-_MODE_RE = re.compile(r"\[mode:\s*(ctf|recon|blue|red)\]", re.I)
+_MODE_RE = re.compile(r"\[mode:\s*(ctf|recon|blue|red|pentest)\]", re.I)
 _MODE_FRAMING = {
     "recon": "Write the findings as a neutral indicator table.",
     "blue": ("Write the findings for a defender: for each indicator give severity, a detection or blocking "
@@ -208,6 +243,9 @@ C2_TOOL_NAMES = {
     "sliver_list_sessions", "sliver_list_jobs", "sliver_list_implants",
     "sliver_request_listener", "sliver_request_implant",
 }
+# Active enumeration: fine against a CTF's own target (CTF mode), never against a third-party site
+# being passively investigated (recon/blue/red mode). See net_tools.py for the per-call scope/loopback guard.
+ACTIVE_NET_TOOLS = {"nmap_scan", "ffuf_scan"}
 
 
 # The GUI checkboxes add these tags to the prompt; they take priority over phrases in the text.
@@ -223,10 +261,9 @@ def _active_tools():
     hidden = set(_DISABLED)
     if WEB_ONLY:
         hidden |= FILE_TOOLS
-    if RECON:
-        hidden |= C2_TOOL_NAMES | {"report_flag"}
-    else:
-        hidden |= {"report_findings"}
+    if RECON:  # passive-only: recon/blue/red. Pentest mode is FINDINGS_MODE but NOT RECON, so it keeps these.
+        hidden |= C2_TOOL_NAMES | ACTIVE_NET_TOOLS
+    hidden |= {"report_findings"} if not FINDINGS_MODE else {"report_flag"}
     return [t for t in TOOLS if t["function"]["name"] not in hidden]
 
 
@@ -277,6 +314,126 @@ TOOLS = [
             "passwords": {"type": "array", "items": {"type": "string"}}},
             "required": ["name", "passwords"]}}},
     {"type": "function", "function": {
+        "name": "read_range",
+        "description": "Read part of a challenge file as a hex+ASCII dump (or decoded text) at a given byte offset. Use this for bytes beyond what read_file shows, up to 4096 bytes per call.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "offset": {"type": "integer"}, "length": {"type": "integer"},
+            "mode": {"type": "string", "enum": ["hex", "text"]}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "grep_files",
+        "description": "Search file contents under the challenges folder (or one sub-folder) for a pattern (plain text or regex). Shows the byte offset and surrounding context of each match.",
+        "parameters": {"type": "object", "properties": {
+            "pattern": {"type": "string"}, "path": {"type": "string"},
+            "fixed": {"type": "boolean", "description": "true = treat pattern as literal text, not regex"},
+            "ignore_case": {"type": "boolean"}},
+            "required": ["pattern"]}}},
+    {"type": "function", "function": {
+        "name": "file_hashes",
+        "description": "md5/sha1/sha256, size, Shannon entropy and printable-byte ratio for a challenge file. High entropy suggests compressed, encrypted or packed data.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "checksec",
+        "description": "Exploit-mitigation facts for an ELF or Windows PE file read directly from the header (PIE/ASLR, NX/DEP, RELRO, stack canary, FORTIFY, Control Flow Guard). Nothing is run.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "notes",
+        "description": "A scratchpad that survives tool-output trimming. action='add' with text to record a fact you want to remember later in the run; action='read' (default) to see everything noted so far; action='clear' to empty it.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["add", "read", "clear"]}, "text": {"type": "string"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "decode",
+        "description": "Decode or decrypt text: method='auto' tries layered encodings (base64/hex/url/binary/decimal/rot13/atbash/morse/zlib/gzip) and reports the best guesses; or name a specific method (base64, base32, base58, hex, url, binary, decimal, rot13, rot_n for all 25 Caesar shifts, atbash, morse, zlib, gzip, reverse, xor_single to try all 256 single-byte keys, xor_key with a known key).",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"}, "method": {"type": "string"}, "key": {"type": "string"}},
+            "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "hash_identify",
+        "description": "Guess a hash's algorithm from its shape (length and format) and give the matching hashcat mode and John the Ripper format name, so you know what to pass to john_crack.",
+        "parameters": {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}}},
+    {"type": "function", "function": {
+        "name": "rsa_solve",
+        "description": "Offline RSA attacks on n/e/c (decimal or 0x hex): given p and q, tiny e (integer root), small factors, Fermat (close primes), Wiener (small private exponent), and a shared factor with another modulus you provide. Returns the private key and decrypted plaintext when an attack succeeds.",
+        "parameters": {"type": "object", "properties": {
+            "n": {"type": "string"}, "e": {"type": "string"}, "c": {"type": "string"},
+            "p": {"type": "string"}, "q": {"type": "string"},
+            "extra_n": {"type": "array", "items": {"type": "string"}, "description": "other RSA moduli from the same challenge, to look for a shared prime factor"}},
+            "required": ["n"]}}},
+    {"type": "function", "function": {
+        "name": "pcap",
+        "description": "Analyse a network capture with tshark. action: summary (default), conversations, http (requests), dns (queries), tls_sni (TLS server names), follow (arg: stream number or 'udp:N', reassembles a stream), filter (arg: a Wireshark display filter), export_http (saves HTTP response bodies into a folder next to the file).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "action": {"type": "string", "enum": ["summary", "conversations", "http", "dns", "tls_sni", "follow", "filter", "export_http"]},
+            "arg": {"type": "string"}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "memory",
+        "description": "Analyse a memory dump with Volatility 3. plugin must be one of: windows.info, windows.pslist, windows.pstree, windows.psscan, windows.cmdline, windows.netscan, windows.netstat, windows.filescan, windows.dlllist, windows.envars, windows.malfind, windows.registry.hivelist, windows.consoles, windows.svcscan, windows.handles, linux.pslist, linux.pstree, linux.bash, linux.lsof, linux.lsmod, banners.Banners. pid narrows dlllist/envars/handles/malfind/lsof to one process.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "plugin": {"type": "string"}, "pid": {"type": "integer"}},
+            "required": ["name", "plugin"]}}},
+    {"type": "function", "function": {
+        "name": "disk",
+        "description": "Analyse a disk image with the Sleuth Kit. action: mmls (list partitions, start here), fsstat (filesystem details, needs offset in sectors from mmls), fls (list files; recursive by default, or the contents of one directory given its inode), istat (details of one inode), icat (save one file by inode into the challenges folder, then previews it).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "action": {"type": "string", "enum": ["mmls", "fsstat", "fls", "istat", "icat"]},
+            "offset": {"type": "integer"}, "inode": {"type": "string"}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "r2_run",
+        "description": "Static (read-only) radare2 analysis of a binary -- the file is never executed. commands is a list or ';'-separated string of: iI ii iE iS iz izz is iM (header/import/export/string/section info), afl aflc afi (function list/info), pdf pdc pdd pd (disassemble/decompile a function or N instructions), px pxw ps (hex/string dump), axt axf (cross-references), s f fs (seek/flag/flag-space), each optionally with '@ symbol-or-address'. Analysis (aa) runs first automatically.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "commands": {"type": "array", "items": {"type": "string"}}},
+            "required": ["name", "commands"]}}},
+    {"type": "function", "function": {
+        "name": "gdb_static",
+        "description": "Inspect a binary with gdb WITHOUT running it -- there is no tool that starts a challenge program. commands is a list or ';'-separated string of: 'info functions|variables|files|sharedlibrary|symbol <x>|address <x>|line <x>', 'disassemble [/r] [function]', 'x/<count><format> <address-or-symbol>' (e.g. x/20i main, x/8xg 0x4010a0), 'print[/x] <symbol>'. Anything that would run the program (run, start, call, set, shell) is refused.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "commands": {"type": "array", "items": {"type": "string"}}},
+            "required": ["name", "commands"]}}},
+    {"type": "function", "function": {
+        "name": "stegseek_crack",
+        "description": "Crack a steghide passphrase quickly with stegseek. mode='wordlist' (default; optional challenge-local wordlist, else rockyou) or mode='seed' (tries every steghide seed value, no wordlist needed -- good when the passphrase isn't in a dictionary).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "wordlist": {"type": "string"}, "mode": {"type": "string", "enum": ["wordlist", "seed"]}},
+            "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "john_crack",
+        "description": "Crack a password hash, or a password-protected .zip/.rar/.pdf/.7z, with John the Ripper and a wordlist (default rockyou, or a challenge-local file). Use hash_identify first to pick fmt. Set is_file=true and hash_or_file=a challenge filename to crack a protected archive directly (its hash is extracted automatically); otherwise hash_or_file is the hash text itself.",
+        "parameters": {"type": "object", "properties": {
+            "hash_or_file": {"type": "string"}, "fmt": {"type": "string"}, "wordlist": {"type": "string"},
+            "is_file": {"type": "boolean"}},
+            "required": ["hash_or_file"]}}},
+    {"type": "function", "function": {
+        "name": "security_headers",
+        "description": "Check the target's response for common security headers (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, Cross-Origin-Opener-Policy) and whether its cookies set Secure/HttpOnly/SameSite. One normal GET, same as a browser visiting the page -- available in every mode, including passive recon.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "tls_info",
+        "description": "Check the target's TLS: negotiated protocol version and cipher, certificate subject/issuer/expiry and subject alt names, and whether the chain and hostname verify. A normal TLS handshake, same as a browser connecting -- available in every mode, including passive recon.",
+        "parameters": {"type": "object", "properties": {
+            "host": {"type": "string"}, "port": {"type": "integer"}}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "tech_fingerprint",
+        "description": "Guess the target's stack from one normal GET: Server/X-Powered-By headers, a <meta generator> tag, cookie names (PHPSESSID, laravel_session, csrftoken, ...), and common framework markers (WordPress, Laravel, Django, Next.js, Angular, React, Vue, ...) in the HTML. Best-effort pattern matching, not definitive. Available in every mode, including passive recon.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "nmap_scan",
+        "description": "Scan the CTF target's ports with nmap. Only usable against the host named in this challenge's prompt (not any other address). mode: 'quick' (top 100 ports, fast, default), 'full' (all 65535 ports, slower), 'service' (version detection on given ports, or nmap's default set). CTF flag-hunt mode only -- unavailable in recon/blue/red mode.",
+        "parameters": {"type": "object", "properties": {
+            "host": {"type": "string"}, "mode": {"type": "string", "enum": ["quick", "full", "service"]},
+            "ports": {"type": "string", "description": "e.g. '22,80,443' or '1-1000'"}},
+            "required": ["host"]}}},
+    {"type": "function", "function": {
+        "name": "ffuf_scan",
+        "description": "Discover hidden paths on the CTF target with ffuf (directory/content brute force). url should contain FUZZ where the wordlist goes, e.g. 'http://target/FUZZ'; FUZZ is appended for you if omitted. Only usable against the host named in this challenge's prompt. wordlist defaults to a small bundled list; extensions e.g. '.php,.txt,.bak' tries each word with those suffixes too. CTF flag-hunt mode only -- unavailable in recon/blue/red mode.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"}, "wordlist": {"type": "string"}, "extensions": {"type": "string"},
+            "method": {"type": "string", "enum": ["GET", "POST", "HEAD"]}},
+            "required": ["url"]}}},
+    {"type": "function", "function": {
         "name": "http_fetch",
         "description": "Send an HTTP request to the web challenge site (only that host is allowed). Use it to read page source, JS files, robots.txt, API endpoints, response headers and Set-Cookie. url may be a full URL or a path like /login. Long bodies are paged: pass offset to read further.",
         "parameters": {"type": "object", "properties": {
@@ -300,7 +457,7 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "n": {"type": "integer"}}, "required": ["url"]}}},
     {"type": "function", "function": {
         "name": "report_findings",
-        "description": "Recon runs only: call once when done, with a compact table of indicators and the evidence for each. Ends the run.",
+        "description": "Recon/blue/red/pentest runs only: call once when done. Ends the run.",
         "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
     {"type": "function", "function": {
         "name": "cypress_inspect",
@@ -392,11 +549,59 @@ _doublechecked = set()  # suspicious flags the model has already been asked to r
 _last_file = None  # the file the most recent tool call touched
 
 
+_IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+_DOMAIN_TOKEN_RE = re.compile(r"\b[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)+\b")
+
+
+def _looks_like_domain(token):
+    """A plausible bare domain, e.g. ehpserver.dev -- distinguished from a challenge filename (ch15.exe,
+    sample.txt) by (a) its last label being a real-looking TLD, same rule the IOC classifier uses
+    (2-letter ccTLD, or in _COMMON_TLDS) and (b) not actually existing as a file in challenges/, which
+    settles the genuinely ambiguous cases (a real file named, say, model.ai)."""
+    tld = token.rsplit(".", 1)[-1].lower()
+    if not (len(tld) == 2 or tld in _COMMON_TLDS):
+        return False
+    return not (CHALLENGES_DIR / token).is_file()
+
+
+def find_bare_domain(text):
+    """A domain with no http(s):// scheme, e.g. 'The challenge is ehpserver.dev' or 'test my site
+    example.com'. Only looked at when find_web_url() found nothing -- an explicit scheme always wins."""
+    for m in _DOMAIN_TOKEN_RE.finditer(text or ""):
+        token = m.group(0)
+        if "." in token and not _IPV4_RE.fullmatch(token) and _looks_like_domain(token):
+            return token
+    return None
+
+
+def probe_scheme(host, timeout=5):
+    """A bare domain (no http/https in the prompt) defaults to https, same as a modern browser address
+    bar. Probed first rather than assumed, so a plain-HTTP-only site still works: any HTTP response
+    (even an error status) counts as 'this scheme connects'; only a hard connection failure falls
+    through to the other scheme. Never raises -- worst case it returns the https guess untested."""
+    for scheme in ("https", "http"):
+        try:
+            req = urllib.request.Request(f"{scheme}://{host}/", method="HEAD",
+                                         headers={"User-Agent": "Mozilla/5.0 (CTF agent)"})
+            urllib.request.urlopen(req, timeout=timeout)
+            return f"{scheme}://{host}/"
+        except urllib.error.HTTPError:
+            return f"{scheme}://{host}/"  # the server answered at all, so this scheme is the right one
+        except (urllib.error.URLError, TimeoutError, OSError):
+            continue
+    return f"https://{host}/"  # neither connected; let the model's own http_fetch surface the real error
+
+
 def pick_target(challenge_text):
-    """Return the first filename-looking token in the prompt, e.g. ch15.exe or ch2/ch2.bin."""
-    import re
-    m = re.search(r"[\w\-./]+\.[A-Za-z0-9]+", challenge_text)
-    return m.group(0) if m else None
+    """Return the first filename-looking token in the prompt, e.g. ch15.exe or ch2/ch2.bin.
+    Skips bare IPv4 addresses and domain-looking tokens (10.10.10.5, ehpserver.dev), which match the
+    same shape but are network/web targets, not files."""
+    for m in re.finditer(r"[\w\-./]+\.[A-Za-z0-9]+", challenge_text or ""):
+        token = m.group(0)
+        if _IPV4_RE.fullmatch(token) or _looks_like_domain(token):
+            continue
+        return token
+    return None
 
 
 def find_web_url(text):
@@ -412,12 +617,25 @@ def find_web_urls(text):
     return list(dict.fromkeys(u.rstrip(".,;)") for u in found))
 
 
+def find_network_target(text):
+    """A bare host:port or 'nc host port' CTF network target with no http(s) scheme, e.g.
+    'nc 10.10.10.5 31337' or '10.10.10.5:1337'. Returns (host, port) or (None, None)."""
+    text = text or ""
+    m = re.search(r"\bnc\s+([A-Za-z0-9][\w.\-]*\.[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})\s+(\d{1,5})\b", text, re.I)
+    if not m:
+        m = re.search(r"\b([A-Za-z0-9][\w\-]*(?:\.[A-Za-z0-9][\w\-]*)+|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})\b", text)
+    if m and 0 < int(m.group(2)) < 65536:
+        return m.group(1).lower(), int(m.group(2))
+    return None, None
+
+
 _FOLLOW_ON_RE = re.compile(r"\bfollow\w*\s+(the\s+)?redirect|redirect\w*\s+(is|are)\s+in\s+scope|redirected\s+site", re.I)
 _FOLLOW_OFF_RE = re.compile(
     r"(don'?t|do\s+not|never|no)\s+follow\w*\s+(the\s+)?redirect|stay\s+on\s+(that|this|the)\s+(site|host)|that\s+site\s+only", re.I)
 
 
-_URL_TOOLS = ("http_fetch", "http_download", "cypress_inspect", "cloak_check", "sample_page")
+_URL_TOOLS = ("http_fetch", "http_download", "cypress_inspect", "cloak_check", "sample_page",
+             "security_headers", "tech_fingerprint", "ffuf_scan")
 
 
 def _call_url(call):
@@ -496,6 +714,10 @@ def run_call(call):
         # Backstop: these tools are not offered in a web run, but a model can still name one.
         return (f"refused: {name} is disabled in this web run. Work only on the web target with "
                 "http_fetch and cypress_inspect.")
+    if RECON and name in ACTIVE_NET_TOOLS:
+        # Backstop: not offered in recon/blue/red mode, but a model can still name one.
+        return (f"refused: {name} is an active technique and this is a passive recon run. "
+                "Use only http_fetch, http_download, cypress_inspect, cloak_check and sample_page.")
     if name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java") and args.get("name"):
         _last_file = args["name"]
     if TARGET and name in ("read_file", "run_tool", "crack_zip", "extract_zip", "decompile_java"):
@@ -519,6 +741,46 @@ def run_call(call):
         return extract_plain_zip(args["name"])
     if name == "try_steghide":
         return try_steghide(args["name"], args.get("passwords", []))
+    if name == "read_range":
+        return read_range(args["name"], args.get("offset", 0), args.get("length", 512), args.get("mode", "hex"))
+    if name == "grep_files":
+        return grep_files(args["pattern"], args.get("path", ""), args.get("fixed", False), args.get("ignore_case", True))
+    if name == "file_hashes":
+        return file_hashes(args["name"])
+    if name == "checksec":
+        return checksec(args["name"])
+    if name == "notes":
+        return notes(args.get("action", "read"), args.get("text", ""))
+    if name == "decode":
+        return decode(args["text"], args.get("method", "auto"), args.get("key"))
+    if name == "hash_identify":
+        return hash_identify(args["value"])
+    if name == "rsa_solve":
+        return rsa_solve(args["n"], args.get("e", 65537), args.get("c"), args.get("p"), args.get("q"), args.get("extra_n"))
+    if name == "pcap":
+        return pcap(args["name"], args.get("action", "summary"), args.get("arg"))
+    if name == "memory":
+        return memory(args["name"], args["plugin"], args.get("pid"))
+    if name == "disk":
+        return disk(args["name"], args.get("action", "mmls"), args.get("offset", 0), args.get("inode"))
+    if name == "r2_run":
+        return r2_run(args["name"], args["commands"])
+    if name == "gdb_static":
+        return gdb_static(args["name"], args["commands"])
+    if name == "stegseek_crack":
+        return stegseek_crack(args["name"], args.get("wordlist"), args.get("mode", "wordlist"))
+    if name == "john_crack":
+        return john_crack(args["hash_or_file"], args.get("fmt", "auto"), args.get("wordlist"), args.get("is_file", False))
+    if name == "security_headers":
+        return security_headers(args.get("url"))
+    if name == "tls_info":
+        return tls_info(args.get("host"), args.get("port", 443))
+    if name == "tech_fingerprint":
+        return tech_fingerprint(args.get("url"))
+    if name == "nmap_scan":
+        return nmap_scan(args["host"], args.get("mode", "quick"), args.get("ports"))
+    if name == "ffuf_scan":
+        return ffuf_scan(args["url"], args.get("wordlist"), args.get("extensions"), args.get("method", "GET"))
     if name == "http_fetch":
         return http_fetch(args["url"], args.get("method", "GET"), args.get("headers"), args.get("body"), args.get("offset", 0))
     if name == "http_download":
@@ -588,7 +850,7 @@ def trim_result(text):
 
 
 def _solve(challenge_text):
-    global TARGET, CHALLENGE_TEXT, WEB_ONLY, RECON, _findings_rejects, MAX_STEPS, _DISABLED
+    global TARGET, CHALLENGE_TEXT, WEB_ONLY, RECON, FINDINGS_MODE, _findings_rejects, MAX_STEPS, _DISABLED
     cfg = app_settings.load() if app_settings else {}
     MAX_STEPS = int(cfg.get("max_steps", 20))
     _DISABLED = app_settings.disabled_tool_names(cfg) if app_settings else set()
@@ -603,6 +865,11 @@ def _solve(challenge_text):
     TARGET = pick_target(challenge_text)
     CHALLENGE_TEXT = challenge_text
     web_url = find_web_url(challenge_text)
+    if not web_url:
+        bare = find_bare_domain(challenge_text)
+        if bare:
+            web_url = probe_scheme(bare)
+            print(f"[web target] no scheme given for {bare}; probed and using {web_url.split('://')[0]}")
     WEB_ONLY = bool(web_url) and not wants_files(challenge_text)
     mode_match = _MODE_RE.search(challenge_text)
     mode = mode_match.group(1).lower() if mode_match else None  # set by the GUI mode buttons
@@ -610,10 +877,19 @@ def _solve(challenge_text):
         print(f"[mode] {mode}")
     if mode == "ctf":
         RECON = False
-    elif mode:
+    elif mode == "pentest":
+        RECON = False  # full tool access -- NOT auto-detectable from free text, only this explicit tag
+    elif mode:  # recon, blue, red
         RECON = WEB_ONLY
     else:
         RECON = WEB_ONLY and bool(_RECON_RE.search(challenge_text))
+    FINDINGS_MODE = RECON or mode == "pentest"
+    web_tools.reset_scope()  # never let host scope leak between runs in the same process
+    reset_notes()
+    net_host, net_port = find_network_target(challenge_text)
+    if net_host and not RECON:
+        web_tools.add_network_host(net_host, net_port)
+        print(f"[net target] {net_host}" + (f":{net_port}" if net_port else ""))
     if web_url:
         # Flag hunts follow redirects to other hosts (the flag can sit on the redirect target).
         # Recon runs stay strict unless the prompt says to follow. "don't follow redirects" turns it off.
@@ -633,7 +909,12 @@ def _solve(challenge_text):
             print("[web only] local challenge files are disabled for this run")
     if RECON:
         print("[recon] passive recon mode: no flag hunt, no path guessing, ends with report_findings")
-    system = RECON_SYSTEM.format(url=web_url) if RECON else (WEB_SYSTEM.format(url=web_url) if WEB_ONLY else SYSTEM)
+    elif mode == "pentest":
+        print("[pentest] full tool access, authorized-target assessment: no flag hunt, ends with report_findings")
+    pentest_target = web_url or (f"{net_host}:{net_port}" if net_host else "the target named in the prompt")
+    system = (PENTEST_SYSTEM.format(url=pentest_target) if mode == "pentest" else
+             RECON_SYSTEM.format(url=web_url) if RECON else
+             (WEB_SYSTEM.format(url=web_url) if WEB_ONLY else SYSTEM))
     if RECON and mode in _MODE_FRAMING:
         system += " " + _MODE_FRAMING[mode]
     if web_url and not WEB_ONLY:
@@ -651,7 +932,7 @@ def _solve(challenge_text):
         )
         print(f"[target] {TARGET}")
     user_text = challenge_text
-    if RECON and web_url:
+    if FINDINGS_MODE and web_url:
         # Always compare user agents up front, so the cloaking finding does not depend on the model.
         pre = cloak_check(web_url)
         print(f"[cloak] {pre.splitlines()[-1]}")
@@ -676,6 +957,11 @@ def _solve(challenge_text):
                 nudge = ("Keep collecting indicators from the target with http_fetch and http_download "
                          "(follow only links, scripts and redirects the site itself shows). When the IOC "
                          "table is filled, call report_findings. Do not guess paths.")
+            elif FINDINGS_MODE:  # pentest mode
+                nudge = (f"You have not called report_findings yet. Keep assessing {pentest_target} with the "
+                         "available tools -- http_fetch, cypress_inspect, security_headers, tls_info, "
+                         "tech_fingerprint, nmap_scan, ffuf_scan -- then call report_findings with the full "
+                         "findings report (issue, evidence, severity, remediation for each).")
             elif WEB_ONLY:
                 nudge = (f"You have not called report_flag yet. Keep working on {web_url} only, with http_fetch "
                          "and cypress_inspect: page source, linked scripts, robots.txt, cookies, storage, "
@@ -760,9 +1046,10 @@ def write_report(challenge_text, flag):
     out_dir = Path(__file__).parent.parent / "writeups" / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / _report_name(challenge_text)
-    if RECON:
+    if FINDINGS_MODE:
         story = flag or "(the run ended without report_findings; see the steps below)"
-        title = "RECON FINDINGS" if flag else "RECON INCOMPLETE"
+        label = "RECON" if RECON else "PENTEST"
+        title = f"{label} FINDINGS" if flag else f"{label} INCOMPLETE"
         result_line = "findings are in the section below" if flag else "no findings reported"
     else:
         story = _narrative(challenge_text, flag) or "(the model could not write a summary; see the steps below)"
@@ -782,7 +1069,7 @@ def write_report(challenge_text, flag):
         "",
         story,
         "",
-        *(["## Indicators collected by the tool", "", _collect_iocs(), ""] if RECON else []),
+        *(["## Indicators collected by the tool", "", _collect_iocs(), ""] if FINDINGS_MODE else []),
         "## Steps",
         "",
     ]
