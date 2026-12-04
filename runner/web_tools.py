@@ -346,26 +346,35 @@ def cloak_check(url):
     global _best_headers
     opener = urllib.request.build_opener(_NoRedirect)
     rows, seen, bodies, sent_by = [], set(), {}, {}
-    for label, ua in CLOAK_UAS:
-        for hlabel, extra in CLOAK_HEADER_SETS:
-            key = f"{label}/{hlabel}"
-            headers = {"User-Agent": ua, **extra}
-            req = urllib.request.Request(full, method="GET", headers=headers)
-            try:
-                resp = opener.open(req, timeout=20)
-            except urllib.error.HTTPError as e:
-                resp = e
-            except (urllib.error.URLError, TimeoutError, ValueError) as e:
-                rows.append(f"{key:26} request failed: {e}")
-                continue
-            body = resp.read(200_000)
-            status = getattr(resp, "status", None) or resp.getcode()
-            digest = hashlib.sha256(body).hexdigest()[:12]
-            seen.add((status, digest))
-            bodies[key] = (status, digest, body)
-            sent_by[key] = headers
-            loc = resp.headers.get("Location")
-            rows.append(f"{key:26} HTTP {status}  {len(body):>7} bytes  sha256 {digest}" + (f"  Location: {loc}" if loc else ""))
+    attempts = [(label, ua, hlabel, extra) for label, ua in CLOAK_UAS for hlabel, extra in CLOAK_HEADER_SETS]
+    for i, (label, ua, hlabel, extra) in enumerate(attempts):
+        key = f"{label}/{hlabel}"
+        print(f"[cloak] {i + 1}/{len(attempts)} {key} ...")  # this block is one long call with no other
+        headers = {"User-Agent": ua, **extra}                # progress output, so show it's alive
+        req = urllib.request.Request(full, method="GET", headers=headers)
+        try:
+            resp = opener.open(req, timeout=8)
+        except urllib.error.HTTPError as e:
+            resp = e
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            rows.append(f"{key:26} request failed: {e}")
+            # A DNS/connection-level failure on the first attempt will repeat identically for every
+            # other user agent and header set -- they change what is sent, not whether the host answers
+            # at all. Stop instead of burning through the rest at the same timeout each.
+            if i == 0:
+                print(f"[cloak] {full} did not answer at all ({e}); skipping the rest of the cloak check")
+                rows.append(f"(skipped the remaining {len(attempts) - 1} checks: the host itself did not "
+                            "answer, so a different user agent or header set would not change that)")
+                return f"cloak check for {full}\n" + "\n".join(rows)
+            continue
+        body = resp.read(200_000)
+        status = getattr(resp, "status", None) or resp.getcode()
+        digest = hashlib.sha256(body).hexdigest()[:12]
+        seen.add((status, digest))
+        bodies[key] = (status, digest, body)
+        sent_by[key] = headers
+        loc = resp.headers.get("Location")
+        rows.append(f"{key:26} HTTP {status}  {len(body):>7} bytes  sha256 {digest}" + (f"  Location: {loc}" if loc else ""))
     extras = []
     # Save each distinct body so it can be diffed by hand, and show how the 200 bodies differ.
     DOWNLOADS.mkdir(parents=True, exist_ok=True)
