@@ -1,4 +1,6 @@
-# Project Cypress
+# The-Grand-Combination-
+
+# Project Cypress. Code Name: (Decode)
 
 An open-source, AI-powered CTF (Capture the Flag) automation framework. A local agent loop routes challenges to an LLM through OmniRoute, picks tools, runs them via Python, and iterates until it captures a flag — no cloud dependency required.
 

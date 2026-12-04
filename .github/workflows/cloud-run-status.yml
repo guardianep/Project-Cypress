@@ -1,0 +1,79 @@
+name: Cypress Cloud run status
+
+# Pulls recent run summaries and flaky-test info from Cypress Cloud using the
+# cy-cloud CLI, and posts them to the run summary. Read-only against Cloud.
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'How many recent runs to list (max 25)'
+        default: '10'
+        required: false
+  push:
+    branches: [feat/cloud-run-status]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cypress-cloud-smoke
+  cancel-in-progress: false
+
+jobs:
+  status:
+    if: github.actor == 'josiahdavegilbert-alt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CYPRESS_CLOUD_TOKEN: ${{ secrets.CLOUD_CLI_ACCESS }}
+      PROJECT_ID: bqcsk9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.23.3'
+          package-manager-cache: false
+      - name: Install cy-cloud CLI outside the repository
+        run: |
+          mkdir -p "$RUNNER_TEMP/cycli" && cd "$RUNNER_TEMP/cycli"
+          npm install --no-save --no-audit --no-fund @cypress/cloud >/dev/null
+          echo "$RUNNER_TEMP/cycli/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check CLI authentication and integration
+        run: |
+          if [ -z "$CYPRESS_CLOUD_TOKEN" ]; then
+            echo "::error::CLOUD_CLI_ACCESS secret is empty"; exit 1
+          fi
+          if ! cy-cloud run list --projectId "$PROJECT_ID" --limit 1 > "$RUNNER_TEMP/runs.json" 2>"$RUNNER_TEMP/cli.err"; then
+            echo "::error::cy-cloud could not list runs. If the error mentions authentication or the CLI integration, enable Cloud CLI for the organization in Cypress Cloud (Integrations page), or refresh the token in the CLOUD_CLI_ACCESS secret."
+            cat "$RUNNER_TEMP/cli.err"; exit 1
+          fi
+      - name: Collect run summaries
+        run: |
+          LIMIT="${{ inputs.limit || '10' }}"
+          cy-cloud run list --projectId "$PROJECT_ID" --limit "$LIMIT" > "$RUNNER_TEMP/runs.json"
+          echo '## Recent Cypress Cloud runs' >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/runs.json" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Flaky test check on the latest run
+        run: |
+          RUNS="$RUNNER_TEMP/runs.json"
+          LATEST=$(node -e "const r=require('$RUNS'); const list=Array.isArray(r)?r:(r.runs||r.data||[]); const run=list[0]&&(list[0].runNumber||list[0].run_number||list[0].number); console.log(run||'')")
+          if [ -z "$LATEST" ]; then echo 'No runs found to inspect for flaky tests.'; exit 0; fi
+          echo "Latest run: $LATEST" >> "$GITHUB_STEP_SUMMARY"
+          if cy-cloud test list --projectId "$PROJECT_ID" --runNumber "$LATEST" --onlyFlaky > "$RUNNER_TEMP/flaky.json" 2>/dev/null; then
+            echo '## Flaky tests in the latest run' >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/flaky.json" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Flaky Test Management is not enabled on this plan; checking retries via passed tests instead.' >> "$GITHUB_STEP_SUMMARY"
+            cy-cloud test list --projectId "$PROJECT_ID" --runNumber "$LATEST" --status passed > "$RUNNER_TEMP/passed.json" 2>/dev/null || true
+            node -e "
+              let out = 'no passed-test data';
+              try { const r = require('$RUNNER_TEMP/passed.json'); const t = r.tests || r.data || r; out = JSON.stringify(t, null, 1).slice(0, 2000); } catch (e) {}
+              console.log(out);
+            " >> "$GITHUB_STEP_SUMMARY"
+          fi
