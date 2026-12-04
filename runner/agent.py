@@ -121,8 +121,28 @@ RECON_SYSTEM = (
     "the page content or redirect target might vary between visits."
 )
 _RECON_RE = re.compile(r"\b(recon\w*|blue\s*team|iocs?|indicators?|osint|threat\s*intel\w*)\b", re.I)
-RECON = False  # set by _solve()
+RECON = False  # set by _solve(): True only for recon/blue/red -- passive-only, hides active/C2 tools
+FINDINGS_MODE = False  # set by _solve(): True for recon/blue/red AND pentest -- ends with report_findings,
+                       # not report_flag. RECON implies FINDINGS_MODE; pentest is FINDINGS_MODE without RECON.
 _findings_rejects = 0  # how many too-short report_findings calls were sent back this run
+
+# Pentest mode: like CTF mode's full tool access (including nmap_scan/ffuf_scan), but for a target you
+# own or are explicitly authorized to test rather than a flag to find. Only ever entered by the GUI's
+# explicit [mode: pentest] tag -- never auto-detected from free text, since it is the most permissive
+# mode and should require a deliberate choice, not an incidental keyword match.
+PENTEST_SYSTEM = (
+    "You are doing an authorized security assessment of ONE target: {url}. The person running this has "
+    "told you they own it or are explicitly authorized to test it. There is no flag. Actively assess it: "
+    "use http_fetch, cypress_inspect, security_headers, tls_info and tech_fingerprint to read what it "
+    "serves, and nmap_scan and ffuf_scan to actively probe ports and hidden paths -- unlike a passive "
+    "recon run, path discovery and active checks are exactly what this mode is for. Stay on the one host "
+    "named (nmap_scan/ffuf_scan refuse anything else, including localhost, automatically). Do not guess "
+    "at credentials, submit forms, or try to log in -- enumerate and identify exposure, don't attempt to "
+    "break into anything. Build a structured findings report: for each issue, state what it is, the "
+    "evidence for it, a severity (low/medium/high), and a concrete remediation step. The tool appends a "
+    "table of hosts, downloads, redirects and tokens it collected automatically; do not repeat those "
+    "verbatim, reference them. When you are done, call report_findings once with the full report."
+)
 
 
 def _collect_iocs():
@@ -209,7 +229,7 @@ def _classify_host(h):
 
 # The GUI mode buttons put "[mode: x]" at the start of the prompt. A mode changes the objective and
 # how findings are written up. It never adds tools, widens scope or allows path guessing.
-_MODE_RE = re.compile(r"\[mode:\s*(ctf|recon|blue|red)\]", re.I)
+_MODE_RE = re.compile(r"\[mode:\s*(ctf|recon|blue|red|pentest)\]", re.I)
 _MODE_FRAMING = {
     "recon": "Write the findings as a neutral indicator table.",
     "blue": ("Write the findings for a defender: for each indicator give severity, a detection or blocking "
@@ -241,10 +261,9 @@ def _active_tools():
     hidden = set(_DISABLED)
     if WEB_ONLY:
         hidden |= FILE_TOOLS
-    if RECON:
-        hidden |= C2_TOOL_NAMES | ACTIVE_NET_TOOLS | {"report_flag"}
-    else:
-        hidden |= {"report_findings"}
+    if RECON:  # passive-only: recon/blue/red. Pentest mode is FINDINGS_MODE but NOT RECON, so it keeps these.
+        hidden |= C2_TOOL_NAMES | ACTIVE_NET_TOOLS
+    hidden |= {"report_findings"} if not FINDINGS_MODE else {"report_flag"}
     return [t for t in TOOLS if t["function"]["name"] not in hidden]
 
 
@@ -438,7 +457,7 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "n": {"type": "integer"}}, "required": ["url"]}}},
     {"type": "function", "function": {
         "name": "report_findings",
-        "description": "Recon runs only: call once when done, with a compact table of indicators and the evidence for each. Ends the run.",
+        "description": "Recon/blue/red/pentest runs only: call once when done. Ends the run.",
         "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
     {"type": "function", "function": {
         "name": "cypress_inspect",
@@ -831,7 +850,7 @@ def trim_result(text):
 
 
 def _solve(challenge_text):
-    global TARGET, CHALLENGE_TEXT, WEB_ONLY, RECON, _findings_rejects, MAX_STEPS, _DISABLED
+    global TARGET, CHALLENGE_TEXT, WEB_ONLY, RECON, FINDINGS_MODE, _findings_rejects, MAX_STEPS, _DISABLED
     cfg = app_settings.load() if app_settings else {}
     MAX_STEPS = int(cfg.get("max_steps", 20))
     _DISABLED = app_settings.disabled_tool_names(cfg) if app_settings else set()
@@ -858,10 +877,13 @@ def _solve(challenge_text):
         print(f"[mode] {mode}")
     if mode == "ctf":
         RECON = False
-    elif mode:
+    elif mode == "pentest":
+        RECON = False  # full tool access -- NOT auto-detectable from free text, only this explicit tag
+    elif mode:  # recon, blue, red
         RECON = WEB_ONLY
     else:
         RECON = WEB_ONLY and bool(_RECON_RE.search(challenge_text))
+    FINDINGS_MODE = RECON or mode == "pentest"
     web_tools.reset_scope()  # never let host scope leak between runs in the same process
     reset_notes()
     net_host, net_port = find_network_target(challenge_text)
@@ -887,7 +909,12 @@ def _solve(challenge_text):
             print("[web only] local challenge files are disabled for this run")
     if RECON:
         print("[recon] passive recon mode: no flag hunt, no path guessing, ends with report_findings")
-    system = RECON_SYSTEM.format(url=web_url) if RECON else (WEB_SYSTEM.format(url=web_url) if WEB_ONLY else SYSTEM)
+    elif mode == "pentest":
+        print("[pentest] full tool access, authorized-target assessment: no flag hunt, ends with report_findings")
+    pentest_target = web_url or (f"{net_host}:{net_port}" if net_host else "the target named in the prompt")
+    system = (PENTEST_SYSTEM.format(url=pentest_target) if mode == "pentest" else
+             RECON_SYSTEM.format(url=web_url) if RECON else
+             (WEB_SYSTEM.format(url=web_url) if WEB_ONLY else SYSTEM))
     if RECON and mode in _MODE_FRAMING:
         system += " " + _MODE_FRAMING[mode]
     if web_url and not WEB_ONLY:
@@ -905,7 +932,7 @@ def _solve(challenge_text):
         )
         print(f"[target] {TARGET}")
     user_text = challenge_text
-    if RECON and web_url:
+    if FINDINGS_MODE and web_url:
         # Always compare user agents up front, so the cloaking finding does not depend on the model.
         pre = cloak_check(web_url)
         print(f"[cloak] {pre.splitlines()[-1]}")
@@ -930,6 +957,11 @@ def _solve(challenge_text):
                 nudge = ("Keep collecting indicators from the target with http_fetch and http_download "
                          "(follow only links, scripts and redirects the site itself shows). When the IOC "
                          "table is filled, call report_findings. Do not guess paths.")
+            elif FINDINGS_MODE:  # pentest mode
+                nudge = (f"You have not called report_findings yet. Keep assessing {pentest_target} with the "
+                         "available tools -- http_fetch, cypress_inspect, security_headers, tls_info, "
+                         "tech_fingerprint, nmap_scan, ffuf_scan -- then call report_findings with the full "
+                         "findings report (issue, evidence, severity, remediation for each).")
             elif WEB_ONLY:
                 nudge = (f"You have not called report_flag yet. Keep working on {web_url} only, with http_fetch "
                          "and cypress_inspect: page source, linked scripts, robots.txt, cookies, storage, "
@@ -1014,9 +1046,10 @@ def write_report(challenge_text, flag):
     out_dir = Path(__file__).parent.parent / "writeups" / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / _report_name(challenge_text)
-    if RECON:
+    if FINDINGS_MODE:
         story = flag or "(the run ended without report_findings; see the steps below)"
-        title = "RECON FINDINGS" if flag else "RECON INCOMPLETE"
+        label = "RECON" if RECON else "PENTEST"
+        title = f"{label} FINDINGS" if flag else f"{label} INCOMPLETE"
         result_line = "findings are in the section below" if flag else "no findings reported"
     else:
         story = _narrative(challenge_text, flag) or "(the model could not write a summary; see the steps below)"
@@ -1036,7 +1069,7 @@ def write_report(challenge_text, flag):
         "",
         story,
         "",
-        *(["## Indicators collected by the tool", "", _collect_iocs(), ""] if RECON else []),
+        *(["## Indicators collected by the tool", "", _collect_iocs(), ""] if FINDINGS_MODE else []),
         "## Steps",
         "",
     ]

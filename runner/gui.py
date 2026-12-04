@@ -61,10 +61,13 @@ WEB_PROMPTS = {
     "recon": "Passive recon of {url}. Collect indicators (hosts, redirects, scripts, server stack) and report them.",
     "blue": "Blue team analysis of {url}. Collect indicators and write the findings for a defender.",
     "red": "Analyse how {url} is built and what it is designed to do, from fetched evidence only.",
+    "pentest": "Active pentest of {url}, which I own or am explicitly authorized to test. Use every available "
+              "tool, including nmap_scan and ffuf_scan, and report the findings with severity and remediation.",
 }
 
 
-MODES = [("CTF flag hunt", "ctf"), ("Passive recon", "recon"), ("Blue team", "blue"), ("Red team (analysis)", "red")]
+MODES = [("CTF flag hunt", "ctf"), ("Passive recon", "recon"), ("Blue team", "blue"), ("Red team (analysis)", "red"),
+         ("Pentest (own target)", "pentest")]
 
 # What each mode button actually does. Kept here (not derived from agent.py at runtime) so opening the
 # window never depends on agent.py's own imports (config.py, which requires an OmniRoute key to be set).
@@ -103,6 +106,19 @@ MODE_INFO = [
      "how the site is built and what it targets. Still analysis of fetched evidence only.",
      ["Same tool access as Passive recon -- no active techniques, same single-host lock",
       "Does not exploit, probe, or reach anything the site does not itself link to"]),
+    ("Pentest, own target (pentest)",
+     "For a target YOU own or are explicitly authorized to test. No flag hunt -- actively assesses the "
+     "target and ends by calling report_findings with a structured report: each issue, its evidence, a "
+     "severity, and a remediation step. Only ever turns on from this button -- typing the word 'pentest' "
+     "into a prompt in another mode does NOT unlock these tools.",
+     ["Same full tool access as CTF flag hunt, including nmap_scan and ffuf_scan (actively probes ports "
+      "and hidden paths) -- the difference from CTF mode is what it does with that access and how it "
+      "reports, not which tools it can call",
+      "Still scope-locked to the one host named in the prompt; nmap_scan/ffuf_scan still refuse "
+      "localhost/this machine unconditionally, same as every other mode",
+      "Does not guess credentials, submit forms, or try to log in -- it enumerates and identifies "
+      "exposure, it does not attempt to break in",
+      "Follows redirects to new hosts by default, like CTF mode"]),
 ]
 
 
@@ -156,8 +172,8 @@ TAGS_RE = re.compile(r"^(\[(?:mode|follow|files):\s*\w+\]\s*)+")
 
 
 def default_follow(mode):
-    """Flag hunts follow redirects to other hosts by default; recon modes do not (matches agent.py)."""
-    return mode == "ctf"
+    """Flag hunts and pentest follow redirects to other hosts by default; recon modes do not (matches agent.py)."""
+    return mode in ("ctf", "pentest")
 
 
 def kill_tree(proc):
